@@ -1,0 +1,298 @@
+import unittest
+
+from langchain_core.documents import Document
+
+from app.workflows.policy_rag import PolicyRAGWorkflow
+
+
+class FakeVectorStore:
+    def __init__(self, results):
+        self.results = results
+        self.requested_limit = None
+
+    def search_with_scores(self, query, limit=5, filters=None):
+        self.requested_limit = limit
+        return self.results[:limit]
+
+
+class FakeChunk:
+    def __init__(self, content):
+        self.content = content
+
+
+class FakeModel:
+    def invoke(self, messages):
+        return FakeChunk("Grounded answer [1]")
+
+    def stream(self, messages):
+        yield FakeChunk("Grounded ")
+        yield FakeChunk("answer [1]")
+
+
+def result(content, page, section, score):
+    return (
+        Document(
+            page_content=content,
+            metadata={
+                "source_document": "policy.pdf",
+                "section": section,
+                "page": page,
+            },
+        ),
+        score,
+    )
+
+
+class PolicyRAGOptimizationTests(unittest.TestCase):
+    def test_requested_bar_chart_payload_is_validated_and_removed_from_answer(self):
+        answer, chart = PolicyRAGWorkflow._extract_bar_chart(
+            "Create a bar chart of service intervals",
+            (
+                "First service: 500 km [1]\nSecond service: 5000 km [1]\n"
+                'BAR_CHART_JSON: {"title":"Service intervals","unit":"km",'
+                '"points":[{"label":"First service","value":500},'
+                '{"label":"Second service","value":5000}]}'
+            ),
+        )
+
+        self.assertNotIn("BAR_CHART_JSON", answer)
+        self.assertEqual(chart["type"], "bar")
+        self.assertEqual(chart["points"][1]["value"], 5000.0)
+
+    def test_chart_payload_is_ignored_when_question_does_not_request_chart(self):
+        answer = (
+            "The interval is 500 km [1]\n"
+            'BAR_CHART_JSON: {"title":"Interval","unit":"km",'
+            '"points":[{"label":"One","value":1},{"label":"Two","value":2}]}'
+        )
+
+        visible, chart = PolicyRAGWorkflow._extract_bar_chart(
+            "When is the service?", answer
+        )
+
+        self.assertEqual(visible, answer)
+        self.assertIsNone(chart)
+
+    def test_chart_is_rejected_when_a_value_is_not_in_cited_evidence(self):
+        chart = {
+            "type": "bar",
+            "title": "Service intervals",
+            "unit": "km",
+            "points": [
+                {"label": "First", "value": 500.0},
+                {"label": "Invented", "value": 4900.0},
+            ],
+            "citation_ids": [],
+        }
+        citations = [
+            {
+                "citation_id": 1,
+                "source_document": "manual.pdf",
+                "section": "Schedule",
+                "page": 1,
+                "content": "First service 500 km; second service 5,000 km",
+                "score": 1.0,
+            }
+        ]
+
+        self.assertIsNone(PolicyRAGWorkflow._ground_chart(chart, citations))
+
+    def test_oil_timeline_question_adds_maintenance_table_query(self):
+        queries = PolicyRAGWorkflow._retrieval_queries(
+            "Tell me all oil-change timelines"
+        )
+
+        self.assertEqual(len(queries), 2)
+        self.assertIn("front fork oil", queries[1])
+
+    def test_follow_up_retrieval_includes_recent_session_context(self):
+        question = PolicyRAGWorkflow._contextualized_question(
+            "What about the filter?",
+            [
+                {
+                    "user": "When should I change my Hunter engine oil?",
+                    "assistant": "Replace it at the maintenance intervals [1].",
+                }
+            ],
+        )
+
+        self.assertIn("Hunter engine oil", question)
+        self.assertIn("Current follow-up question: What about the filter?", question)
+
+    def test_flattened_oil_table_is_made_readable(self):
+        content = (
+            "Km (x 1,000) 0.5 5 10 15 20 25 30 35 40 45 50\n"
+            "1 Engline oil (level check / replace) RIRIRIRIRIR"
+        )
+
+        normalized = PolicyRAGWorkflow._normalize_maintenance_table(content, True)
+
+        self.assertIn("replace at 500; 10,000; 20,000", normalized)
+        self.assertIn("1.5, 12, 24", normalized)
+        self.assertIn("every 1,000 km", normalized)
+
+    def test_missing_citation_is_recovered_from_numeric_evidence(self):
+        evidence = [
+            {
+                "citation_id": 1,
+                "source_document": "manual.pdf",
+                "section": "Maintenance",
+                "page": 85,
+                "content": "Replace engine oil at 500 and 10,000 km.",
+                "score": 0.9,
+                "start_index": 0,
+                "chunk_number": 1,
+            },
+            {
+                "citation_id": 2,
+                "source_document": "manual.pdf",
+                "section": "Maintenance",
+                "page": 87,
+                "content": "Replace front fork oil at 20,000 and 40,000 km.",
+                "score": 0.8,
+                "start_index": 0,
+                "chunk_number": 2,
+            },
+        ]
+
+        answer = PolicyRAGWorkflow._attach_missing_citations(
+            "- Replace front fork oil at 20,000 and 40,000 km.", evidence
+        )
+
+        self.assertTrue(answer.endswith("[2]"))
+
+    def test_required_oil_details_are_not_dropped(self):
+        evidence = [
+            {
+                "citation_id": 1,
+                "source_document": "manual.pdf",
+                "section": "Maintenance",
+                "page": 85,
+                "content": "The engine-oil filter follows the replacement intervals.",
+                "score": 0.9,
+                "start_index": 0,
+                "chunk_number": 1,
+            },
+            {
+                "citation_id": 2,
+                "source_document": "manual.pdf",
+                "section": "Lubricants",
+                "page": 24,
+                "content": (
+                    "RECOMMENDED OILS: Royal Enfield Fork Oil, 452 ± 2.5 cc. "
+                    "A wrong or mixed grade can shorten moving-part life."
+                ),
+                "score": 0.8,
+                "start_index": 0,
+                "chunk_number": 2,
+            },
+        ]
+
+        answer = PolicyRAGWorkflow._append_required_oil_details(
+            "Give me the oil change timeline", "Engine schedule [1].", evidence
+        )
+
+        self.assertIn("engine-oil filter", answer)
+        self.assertIn("452 ± 2.5 cc", answer)
+        self.assertIn("wrong or mixed", answer)
+
+    def test_filter_follow_up_resolves_from_session_retrieval_evidence(self):
+        evidence = [
+            {
+                "citation_id": 1,
+                "source_document": "manual.pdf",
+                "section": "Maintenance",
+                "page": 85,
+                "content": (
+                    "Engine oil: replace at 500; 10,000; 20,000; 30,000; "
+                    "40,000; and 50,000 km. The engine-oil filter follows "
+                    "the replacement intervals shown for the oil-change columns."
+                ),
+                "score": 0.9,
+                "start_index": 0,
+                "chunk_number": 1,
+            }
+        ]
+
+        answer = PolicyRAGWorkflow._resolve_grounded_follow_up(
+            "What about the filter?", "The evidence is unclear.", evidence
+        )
+
+        self.assertIn("engine-oil filter", answer)
+        self.assertIn("10,000", answer)
+        self.assertTrue(answer.endswith("[1]."))
+
+    def test_context_is_diverse_deduplicated_and_bounded(self):
+        store = FakeVectorStore(
+            [
+                result("top fact", 1, "Intro", 0.9),
+                result("top fact", 1, "Intro", 0.89),
+                result("adjacent fact", 1, "Intro", 0.8),
+                result("buried fact", 250, "Penalty", 0.79),
+            ]
+        )
+        workflow = PolicyRAGWorkflow(
+            vector_store=store,
+            chat_model=FakeModel(),
+            min_similarity_score=0.1,
+        )
+        workflow.max_evidence = 3
+        workflow.max_context_chars = 100
+
+        state = {"question": "penalty", "limit": 3, "filters": {}}
+        state.update(workflow._retrieve_evidence(state))
+        state.update(workflow._optimize_context(state))
+
+        self.assertEqual([item["page"] for item in state["evidence"]], [1, 250, 1])
+        self.assertEqual([item["citation_id"] for item in state["evidence"]], [1, 2, 3])
+        self.assertLessEqual(state["context_chars"], 100)
+        self.assertGreater(store.requested_limit, 3)
+
+    def test_stream_reports_ttft_and_final_citations(self):
+        store = FakeVectorStore([result("policy fact", 8, "Rules", 0.9)])
+        workflow = PolicyRAGWorkflow(
+            vector_store=store,
+            chat_model=FakeModel(),
+            min_similarity_score=0.1,
+        )
+
+        events = list(workflow.stream("What is the rule?", limit=1))
+
+        self.assertEqual([event["type"] for event in events], ["token", "token", "done"])
+        self.assertEqual(events[-1]["answer"], "Grounded answer [1]")
+        self.assertEqual(events[-1]["citations"][0]["page"], 8)
+        self.assertIn("ttft_ms", events[-1]["metrics"])
+        self.assertEqual(events[-1]["metrics"]["evidence_count"], 1)
+
+    def test_requested_ordinal_promotes_matching_schedule_passage(self):
+        store = FakeVectorStore(
+            [
+                result("Generic service and warranty information", 91, "Warranty", 0.9),
+                result(
+                    "3rd Free service: 10,000 km / 12 Months",
+                    102,
+                    "SERVICE / MAINTENANCE RECORD",
+                    0.8,
+                ),
+            ]
+        )
+        workflow = PolicyRAGWorkflow(
+            vector_store=store,
+            chat_model=FakeModel(),
+            min_similarity_score=0.1,
+        )
+
+        state = {
+            "question": "When should my third service be?",
+            "limit": 2,
+            "filters": {},
+        }
+        state.update(workflow._retrieve_evidence(state))
+        state.update(workflow._optimize_context(state))
+
+        self.assertEqual(state["evidence"][0]["page"], 102)
+        self.assertEqual(state["evidence"][0]["citation_id"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
