@@ -14,6 +14,9 @@ wheels/
 # Locally generated FAISS index
 data/vector_store/
 data/uploads/
+data/state/
+data/models/
+data/fine_tuning/compiled/
 
 
 .env
