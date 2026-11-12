@@ -26,6 +26,52 @@
           <ul class="ingested-files-list" data-upload-list></ul>
         </section>
       </section>
+      <section class="employee-analytics" aria-labelledby="employee-analytics-title">
+        <header class="analytics-heading">
+          <div>
+            <h2 id="employee-analytics-title">Workforce analytics</h2>
+            <p>Live aggregates from the employee graph. Charts refresh after every successful upload.</p>
+          </div>
+          <button class="analytics-refresh" type="button" data-analytics-refresh>Refresh data</button>
+        </header>
+        <p class="analytics-status" data-analytics-status role="status">Loading workforce data…</p>
+        <div class="analytics-summary" data-analytics-summary hidden></div>
+        <div class="analytics-grid" data-analytics-grid hidden>
+          <article class="chart-panel">
+            <h3>Headcount by department</h3>
+            <p>Current distribution across organizational units.</p>
+            <div class="bar-chart" data-chart="departments"></div>
+          </article>
+          <article class="chart-panel">
+            <h3>Employees by location</h3>
+            <p>Top represented office and remote locations.</p>
+            <div class="bar-chart" data-chart="locations"></div>
+          </article>
+          <article class="chart-panel">
+            <h3>Experience distribution</h3>
+            <p>Employees grouped by recorded years of experience.</p>
+            <div class="bar-chart" data-chart="experience"></div>
+          </article>
+          <article class="chart-panel">
+            <h3>Most common skills</h3>
+            <p>Frequently recorded capabilities across the directory.</p>
+            <div class="bar-chart" data-chart="skills"></div>
+          </article>
+        </div>
+        <section class="salary-chart-panel" aria-labelledby="salary-chart-title">
+          <div>
+            <h3 id="salary-chart-title">Average salary by department</h3>
+            <p>Compensation aggregates require authorized HR access.</p>
+          </div>
+          <form class="salary-chart-access" data-salary-chart-form>
+            <label for="analytics-hr-key">HR API key</label>
+            <input id="analytics-hr-key" type="password" autocomplete="off" spellcheck="false" placeholder="Enter authorized key">
+            <button type="submit">Load salary chart</button>
+          </form>
+          <p class="salary-chart-status" data-salary-chart-status></p>
+          <div class="bar-chart salary-chart" data-chart="salary_by_department" hidden></div>
+        </section>
+      </section>
     </main>
     <script src="/ui/app.js"></script>
   </body>

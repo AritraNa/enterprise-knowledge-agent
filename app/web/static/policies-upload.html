@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Upload policy · Enterprise Knowledge Agent</title>
+    <title>Add knowledge · Enterprise Knowledge Agent</title>
     <link rel="stylesheet" href="/ui/styles.css">
   </head>
   <body data-page="operation" data-collection="policies" data-operation="upload">
@@ -12,17 +12,22 @@
       <nav class="nav"><a class="active" href="/ui/policies-upload.html">Policies</a><a href="/ui/employees-upload.html">Employees</a><a href="/docs">API docs</a></nav>
     </header>
     <main class="page">
-      <div class="breadcrumbs"><a href="/ui/">Home</a> / Policies / Upload</div>
+      <div class="breadcrumbs"><a href="/ui/">Home</a> / Knowledge / Upload</div>
       <div class="eyebrow">Policies</div>
-      <h1>Ingest a policy PDF</h1>
-      <p class="lead">The file is chunked, stored in Neo4j, and ready for source-backed search.</p>
+      <h1>Bring company knowledge into the agent.</h1>
+      <p class="lead">Upload PDF, Word, email, HTML, text, CSV, Excel, or SQLite content. Scanned PDF pages are OCRed automatically before indexing.</p>
       <section class="panel">
-        <h2>Upload policy</h2>
-        <form id="operation-form"><label for="file">PDF file</label><input id="file" type="file" accept="application/pdf,.pdf" required><button type="submit">Upload and index</button></form>
+        <h2>Upload a document or database</h2>
+        <form id="operation-form"><label for="file">Knowledge file</label><input id="file" type="file" accept=".pdf,.docx,.txt,.md,.html,.htm,.eml,.csv,.xlsx,.db,.sqlite,.sqlite3" required><button type="submit">Upload and index</button></form>
         <div id="result" class="result"></div>
+        <form class="website-ingest" id="website-form">
+          <label for="website-url">Or index a public website page</label>
+          <div><input id="website-url" type="url" placeholder="https://example.com/knowledge/article" required><button type="submit">Index website</button></div>
+          <p id="website-status" aria-live="polite"></p>
+        </form>
         <section class="ingested-files" aria-labelledby="policy-uploads-title">
-          <div class="ingested-files-heading"><h3 id="policy-uploads-title">Uploaded policy files</h3><span data-upload-count></span></div>
-          <p class="ingested-files-empty" data-upload-empty>No policy PDFs uploaded yet.</p>
+          <div class="ingested-files-heading"><h3 id="policy-uploads-title">Uploaded knowledge files</h3><span data-upload-count></span></div>
+          <p class="ingested-files-empty" data-upload-empty>No knowledge files uploaded yet.</p>
           <ul class="ingested-files-list" data-upload-list></ul>
         </section>
       </section>

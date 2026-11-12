@@ -1,5 +1,6 @@
 import os
 import re
+from collections import Counter, defaultdict
 
 from langchain_core.documents import Document
 
@@ -19,9 +20,20 @@ class EmployeeRAGWorkflow(PolicyRAGWorkflow):
             vector_store=vector_store or EmployeeVectorStore(),
             **kwargs,
         )
+        # Employee directory questions can intentionally return many records;
+        # do not apply the tighter long-policy prompt cap to this workflow.
+        self.max_evidence = int(os.getenv("RAG_MAX_EMPLOYEE_EVIDENCE", "50"))
+        self.retrieval_candidates = self.max_evidence
+        self.max_context_chars = int(
+            os.getenv("RAG_MAX_EMPLOYEE_CONTEXT_CHARS", "50000")
+        )
 
     def ask(
-        self, question: str, limit: int = 5, filters: dict[str, str | None] | None = None
+        self,
+        question: str,
+        limit: int = 5,
+        filters: dict[str, str | None] | None = None,
+        history: list[dict[str, str]] | None = None,
     ) -> PolicyRAGState:
         """Route structured employee analytics to Neo4j, otherwise run RAG."""
         filters = filters or {}
@@ -30,7 +42,7 @@ class EmployeeRAGWorkflow(PolicyRAGWorkflow):
             if not filters.get("include_sensitive"):
                 return self._respond_insufficient({"sensitive_access_denied": True})
             return self._run_salary_analytics(intent)
-        return super().ask(question, limit, filters)
+        return super().ask(question, limit, filters, history)
 
     @staticmethod
     def _analytics_intent(question: str) -> dict[str, float | str] | None:
@@ -107,9 +119,21 @@ class EmployeeRAGWorkflow(PolicyRAGWorkflow):
         ).get("include_sensitive"):
             return {"evidence": [], "sensitive_access_denied": True}
         include_sensitive = bool(state.get("filters", {}).get("include_sensitive"))
+        requested_limit = (
+            self.max_evidence
+            if self._chart_requested(state["question"])
+            or (
+                include_sensitive
+                and self._requests_sensitive_data(state["question"])
+            )
+            else state.get("limit", 5)
+        )
+        retrieval_question = self._contextualized_question(
+            state["question"], state.get("history", [])
+        )
         results = self.vector_store.search_with_scores(
-            state["question"],
-            state.get("limit", 5),
+            retrieval_question,
+            requested_limit,
             filters=state.get("filters"),
             include_sensitive=include_sensitive,
         )
@@ -117,7 +141,11 @@ class EmployeeRAGWorkflow(PolicyRAGWorkflow):
 
         for citation_id, (document, score) in enumerate(results, start=1):
             evidence.append(self._employee_evidence(document, score, citation_id))
-        return {"evidence": evidence}
+        return {
+            "evidence": evidence,
+            "retrieval_question": retrieval_question,
+            "limit": requested_limit,
+        }
 
     @staticmethod
     def _requests_sensitive_data(question: str) -> bool:
@@ -155,8 +183,21 @@ class EmployeeRAGWorkflow(PolicyRAGWorkflow):
 
     def _generate_answer(self, state: PolicyRAGState) -> PolicyRAGState:
         evidence = state["evidence"]
-        response = self._model().invoke(
-            [
+        deterministic_chart = self._employee_chart_from_evidence(
+            state["question"], evidence
+        )
+        if deterministic_chart:
+            dimension = deterministic_chart["title"].casefold()
+            record_count = int(deterministic_chart.pop("_record_count", len(evidence)))
+            return {
+                "answer": (
+                    f"Created the requested {dimension} bar chart from "
+                    f"{record_count} matching employee records."
+                ),
+                "citations": evidence,
+                "chart": deterministic_chart,
+            }
+        messages = [
                 (
                     "system",
                     "You are an enterprise employee-directory assistant. "
@@ -169,16 +210,229 @@ class EmployeeRAGWorkflow(PolicyRAGWorkflow):
                     "If the records do not contain enough information to answer the question or perform the requested calculation reliably, say so. "
                     "For an authorized compensation question, include every matching employee record relevant to the requested calculation or result. Do not omit a matching record or claim a count unless the evidence establishes it.",
                 ),
-                (
-                    "human",
-                    f"Question: {state['question']}\n\n"
-                    f"Employee records:\n{self._format_evidence(evidence)}",
-                ),
             ]
+        for turn in state.get("history", [])[-3:]:
+            messages.append(("human", turn["user"]))
+            messages.append(("assistant", turn["assistant"]))
+        messages.append(
+            (
+                "human",
+                f"Current question: {state['question']}"
+                f"{self._employee_chart_instruction(state['question'])}\n\n"
+                f"Employee records for this turn:\n{self._format_evidence(evidence)}",
+            )
         )
+        response = self._model().invoke(messages)
         answer = str(response.content).strip()
+        answer, chart = self._extract_bar_chart(state["question"], answer)
         cited_ids = {int(value) for value in self._citation_pattern.findall(answer)}
         citations = [item for item in evidence if item["citation_id"] in cited_ids]
         # A source list is still returned when a model omits inline [1] markers.
         # This keeps the answer usable while preserving the retrieved evidence.
-        return {"answer": answer, "citations": citations or evidence}
+        citations = citations or evidence
+        return {
+            "answer": answer,
+            "citations": citations,
+            "chart": self._ground_chart(chart, citations),
+        }
+
+    @classmethod
+    def _employee_chart_from_evidence(
+        cls, question: str, evidence: list[Evidence]
+    ) -> dict | None:
+        """Build common employee charts from records instead of model arithmetic."""
+        if not cls._chart_requested(question) or not evidence:
+            return None
+        normalized = question.casefold()
+        salary_requested = bool(
+            re.search(r"\b(salary|compensation|pay|ctc|lpa|wage)\b", normalized)
+        )
+        if salary_requested:
+            grouping_field = (
+                "Location"
+                if "location" in normalized or "office" in normalized
+                else "Job title"
+                if "job title" in normalized or "role" in normalized
+                else "Department"
+            )
+            filtered = cls._filter_chart_evidence(
+                question, evidence, grouping_field
+            )
+            return cls._salary_chart(filtered, grouping_field)
+        field: str | None = None
+        title = ""
+        if "department" in normalized:
+            field, title = "Department", "Employee count by department"
+        elif "location" in normalized or "office" in normalized:
+            field, title = "Location", "Employee count by location"
+        elif "skill" in normalized:
+            field, title = "Skills", "Employees by skill"
+        elif "job title" in normalized or "role" in normalized:
+            field, title = "Job title", "Employee count by job title"
+        elif "experience" in normalized:
+            filtered = cls._filter_chart_evidence(question, evidence, "Experience")
+            return cls._experience_chart(filtered)
+        if not field:
+            return None
+
+        evidence = cls._filter_chart_evidence(question, evidence, field)
+        counts: Counter[str] = Counter()
+        skill_labels: dict[str, str] = {}
+        for item in evidence:
+            value = cls._record_field(item["content"], field)
+            if not value:
+                continue
+            values = [part.strip() for part in value.split(",")] if field == "Skills" else [value]
+            if field == "Skills":
+                for part in values:
+                    key = re.sub(r"[^a-z0-9]+", "", part.casefold())
+                    if not key:
+                        continue
+                    skill_labels.setdefault(key, part)
+                    counts[key] += 1
+            else:
+                counts.update(part for part in values if part)
+        points = [
+            {
+                "label": skill_labels.get(label, label),
+                "value": float(value),
+            }
+            for label, value in counts.most_common(20)
+        ]
+        if not points:
+            return None
+        return {
+            "type": "bar",
+            "title": title,
+            "unit": "employees",
+            "points": points,
+            "citation_ids": [item["citation_id"] for item in evidence],
+            "_record_count": len(evidence),
+        }
+
+    @classmethod
+    def _experience_chart(cls, evidence: list[Evidence]) -> dict | None:
+        buckets = Counter()
+        order = ("Under 2 years", "2–4 years", "5–7 years", "8+ years")
+        for item in evidence:
+            value = cls._record_field(item["content"], "Experience")
+            match = re.search(r"\d+(?:\.\d+)?", value or "")
+            if not match:
+                continue
+            years = float(match.group())
+            label = (
+                order[0] if years < 2 else order[1] if years < 5 else order[2] if years < 8 else order[3]
+            )
+            buckets[label] += 1
+        points = [
+            {"label": label, "value": float(buckets[label])}
+            for label in order
+            if buckets[label]
+        ]
+        if not points:
+            return None
+        return {
+            "type": "bar",
+            "title": "Employee experience distribution",
+            "unit": "employees",
+            "points": points,
+            "citation_ids": [item["citation_id"] for item in evidence],
+            "_record_count": len(evidence),
+        }
+
+    @classmethod
+    def _salary_chart(
+        cls, evidence: list[Evidence], grouping_field: str = "Department"
+    ) -> dict | None:
+        salaries: defaultdict[str, list[float]] = defaultdict(list)
+        for item in evidence:
+            group = cls._record_field(item["content"], grouping_field)
+            salary = cls._record_field(item["content"], "Salary")
+            match = re.search(r"\d+(?:\.\d+)?", salary or "")
+            if group and match:
+                salaries[group].append(float(match.group()))
+        points = [
+            {"label": label, "value": round(sum(values) / len(values), 2)}
+            for label, values in sorted(salaries.items())
+        ]
+        if not points:
+            return None
+        return {
+            "type": "bar",
+            "title": f"Average salary by {grouping_field.casefold()}",
+            "unit": "LPA",
+            "points": points,
+            "citation_ids": [item["citation_id"] for item in evidence],
+            "_record_count": len(evidence),
+        }
+
+    @classmethod
+    def _filter_chart_evidence(
+        cls, question: str, evidence: list[Evidence], dimension_field: str
+    ) -> list[Evidence]:
+        """Apply explicit employee values mentioned alongside a grouping request."""
+        filtered = list(evidence)
+        question_text = question.casefold()
+        for field in ("Department", "Location", "Job title", "Skills"):
+            if field == dimension_field:
+                continue
+            values: dict[str, str] = {}
+            for item in evidence:
+                raw_value = cls._record_field(item["content"], field)
+                if not raw_value:
+                    continue
+                parts = raw_value.split(",") if field == "Skills" else [raw_value]
+                for value in parts:
+                    clean = value.strip()
+                    if clean:
+                        values.setdefault(clean.casefold(), clean)
+            mentioned = {
+                normalized
+                for normalized, value in values.items()
+                if re.search(
+                    rf"(?<!\w){re.escape(value.casefold())}(?!\w)",
+                    question_text,
+                )
+            }
+            if not mentioned:
+                continue
+            filtered = [
+                item
+                for item in filtered
+                if cls._record_matches(item["content"], field, mentioned)
+            ]
+        return filtered
+
+    @classmethod
+    def _record_matches(
+        cls, content: str, field: str, expected: set[str]
+    ) -> bool:
+        value = cls._record_field(content, field)
+        if not value:
+            return False
+        actual = (
+            {part.strip().casefold() for part in value.split(",")}
+            if field == "Skills"
+            else {value.casefold()}
+        )
+        return bool(actual & expected)
+
+    @staticmethod
+    def _record_field(content: str, field: str) -> str | None:
+        match = re.search(rf"^{re.escape(field)}:\s*(.+)$", content, re.I | re.M)
+        return match.group(1).strip() if match else None
+
+    @classmethod
+    def _employee_chart_instruction(cls, question: str) -> str:
+        if not cls._chart_requested(question):
+            return ""
+        return (
+            "\nThe user requested a bar chart. In the written answer, put each "
+            "plotted fact on its own line as `Label: number unit [citation]`. "
+            "After the answer, add exactly one final line beginning "
+            "`BAR_CHART_JSON:` followed by compact JSON shaped as "
+            '{"title":"...","unit":"...","points":'
+            '[{"label":"...","value":0}]}. Use 2-20 numeric points and only '
+            "values calculated from the provided employee records. Do not use a "
+            "Markdown code fence."
+        )

@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import os
 import re
 from datetime import UTC, datetime
@@ -8,6 +9,9 @@ from langchain_openai import OpenAIEmbeddings
 from neo4j import GraphDatabase
 
 from app.retrieval.embedding_utils import create_embeddings
+
+
+logger = logging.getLogger(__name__)
 
 
 class PolicyVectorStore:
@@ -115,7 +119,18 @@ class PolicyVectorStore:
         This keeps an active policy-type query from being crowded out by chunks
         belonging to unrelated or superseded documents.
         """
-        query_vector = self.embeddings.embed_query(query)
+        query_vector: list[float] | None = None
+        try:
+            query_vector = self.embeddings.embed_query(query)
+        except Exception as error:
+            # Hybrid retrieval must remain useful when the embedding service is
+            # temporarily unavailable. The full-text index is independent of
+            # Ollama and can still retrieve exact policy names, schedules,
+            # section headings, limits, and other domain terms.
+            logger.warning(
+                "Policy embedding lookup failed; using keyword-only retrieval: %s",
+                error,
+            )
         filters = {"status": "active", **(filters or {})}
         candidate_limit = max(limit * 5, 20)
         vector_cypher = """
@@ -167,7 +182,11 @@ class PolicyVectorStore:
             "status": filters.get("status"),
         }
         with self.driver.session() as session:
-            vector_records = session.run(vector_cypher, **parameters).data()
+            vector_records = (
+                session.run(vector_cypher, **parameters).data()
+                if query_vector is not None
+                else []
+            )
             keyword_records = session.run(keyword_cypher, **parameters).data()
 
         # Semantic similarity is the primary signal; lexical relevance is a
@@ -185,9 +204,12 @@ class PolicyVectorStore:
 
         ranked = []
         for record in merged.values():
-            score = (0.80 * max(record["vector_score"], 0.0)) + (
-                0.20 * record.get("keyword_score", 0.0)
-            )
+            if query_vector is None:
+                score = record.get("keyword_score", 0.0)
+            else:
+                score = (0.80 * max(record["vector_score"], 0.0)) + (
+                    0.20 * record.get("keyword_score", 0.0)
+                )
             document = Document(
                 page_content=record["content"],
                 metadata={

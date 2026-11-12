@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Performance observability · Enterprise Knowledge Agent</title><link rel="stylesheet" href="/ui/styles.css"></head>
+  <body data-page="observability">
+    <header class="topbar"><a class="brand" href="/ui/"><span class="brand-mark">Ansyst</span>Enterprise Knowledge Agent</a><nav class="nav"></nav></header>
+    <main class="page analysis-page">
+      <div class="breadcrumbs"><a href="/ui/">Knowledge Agent</a> / Observability</div>
+      <h1>Know how the agent performs.</h1>
+      <p class="lead">Persistent request latency and failure telemetry without storing prompts, answers, or document content.</p>
+      <form class="analysis-toolbar compact-toolbar" id="observability-form">
+        <label>Time window<select id="metrics-hours"><option value="1">Last hour</option><option value="24" selected>Last 24 hours</option><option value="168">Last 7 days</option><option value="720">Last 30 days</option></select></label>
+        <label>Admin key <span>(only when configured)</span><input id="metrics-admin-key" type="password" autocomplete="off"></label>
+        <button type="submit">Refresh metrics</button>
+      </form>
+      <p class="analysis-status" id="metrics-status" aria-live="polite"></p>
+      <section id="metrics-results" hidden>
+        <div class="metric-strip" id="metrics-summary"></div>
+        <div class="analysis-split">
+          <section><h2>Routes</h2><div class="data-list" id="route-metrics"></div></section>
+          <section><h2>Recent requests</h2><div class="data-list" id="recent-events"></div></section>
+        </div>
+      </section>
+    </main>
+    <script src="/ui/app.js"></script>
+  </body>
+</html>

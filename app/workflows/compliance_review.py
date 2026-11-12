@@ -1,4 +1,3 @@
-import os
 import re
 from collections.abc import Iterable
 from typing import TypedDict
@@ -7,6 +6,7 @@ from langchain_core.documents import Document
 from langchain_openai import ChatOpenAI
 
 from app.retrieval.policy_vector_store import PolicyVectorStore
+from app.workflows.chat_model import build_chat_model
 
 
 class ComplianceEvidence(TypedDict):
@@ -121,18 +121,7 @@ support a conclusion, explicitly say that it needs human review.""",
 
     def _model(self) -> ChatOpenAI:
         if self.chat_model is None:
-            base_url = os.getenv("OLLAMA_BASE_URL")
-            model = os.getenv("DOCUMENT_INGESTION_MODEL")
-            if not base_url or not model:
-                raise RuntimeError(
-                    "Set OLLAMA_BASE_URL and DOCUMENT_INGESTION_MODEL in .env before reviewing a document."
-                )
-            self.chat_model = ChatOpenAI(
-                model=model,
-                base_url=base_url,
-                api_key=os.getenv("OLLAMA_API_KEY", "ollama"),
-                temperature=0,
-            )
+            self.chat_model = build_chat_model()
         return self.chat_model
 
     @staticmethod

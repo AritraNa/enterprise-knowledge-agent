@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Compare policy versions · Enterprise Knowledge Agent</title><link rel="stylesheet" href="/ui/styles.css"></head>
+  <body data-page="comparison">
+    <header class="topbar"><a class="brand" href="/ui/"><span class="brand-mark">Ansyst</span>Enterprise Knowledge Agent</a><nav class="nav"></nav></header>
+    <main class="page analysis-page">
+      <div class="breadcrumbs"><a href="/ui/">Knowledge Agent</a> / Policy version comparison</div>
+      <h1>See exactly what changed.</h1>
+      <p class="lead">Choose two uploaded documents to identify added, removed, modified, and unchanged clauses. Comparisons are deterministic and keep the original clause text visible.</p>
+      <form class="analysis-toolbar" id="comparison-form">
+        <label>Older document<select id="older-document" required></select></label>
+        <label>Newer document<select id="newer-document" required></select></label>
+        <label class="checkbox-control"><input id="include-unchanged" type="checkbox"> Include unchanged clauses</label>
+        <button type="submit">Compare versions</button>
+      </form>
+      <p class="analysis-status" id="comparison-status" aria-live="polite"></p>
+      <section id="comparison-results" hidden>
+        <div class="metric-strip" id="comparison-summary"></div>
+        <div class="clause-list" id="clause-list"></div>
+      </section>
+    </main>
+    <script src="/ui/app.js"></script>
+  </body>
+</html>

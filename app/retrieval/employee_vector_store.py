@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 
@@ -7,6 +8,9 @@ from neo4j import GraphDatabase
 
 from app.models.employee import Employee
 from app.retrieval.embedding_utils import create_embeddings
+
+
+logger = logging.getLogger(__name__)
 
 
 class EmployeeVectorStore:
@@ -54,6 +58,78 @@ class EmployeeVectorStore:
         with self.driver.session() as session:
             session.run(query, rows=rows).consume()
 
+    def analytics(self, *, include_salary: bool = False) -> dict:
+        """Return chart-ready workforce aggregates without exposing records."""
+        queries = {
+            "departments": """
+                MATCH (employee:Employee)-[:WORKS_FOR]->(department:Department)
+                RETURN coalesce(department.name, 'Unassigned') AS label,
+                       count(employee) AS value
+                ORDER BY value DESC, label
+            """,
+            "locations": """
+                MATCH (employee:Employee)
+                RETURN coalesce(employee.location, 'Unspecified') AS label,
+                       count(employee) AS value
+                ORDER BY value DESC, label
+                LIMIT 12
+            """,
+            "experience": """
+                MATCH (employee:Employee)
+                WITH CASE
+                    WHEN employee.experience_years IS NULL THEN 'Unknown'
+                    WHEN employee.experience_years < 2 THEN 'Under 2 years'
+                    WHEN employee.experience_years < 5 THEN '2–4 years'
+                    WHEN employee.experience_years < 8 THEN '5–7 years'
+                    ELSE '8+ years'
+                END AS label,
+                CASE
+                    WHEN employee.experience_years IS NULL THEN 4
+                    WHEN employee.experience_years < 2 THEN 0
+                    WHEN employee.experience_years < 5 THEN 1
+                    WHEN employee.experience_years < 8 THEN 2
+                    ELSE 3
+                END AS bucket_order
+                RETURN label, count(*) AS value, bucket_order
+                ORDER BY bucket_order
+            """,
+            "skills": """
+                MATCH (employee:Employee)-[:HAS_SKILL]->(skill:Skill)
+                RETURN coalesce(skill.name, skill.normalized_name) AS label,
+                       count(employee) AS value
+                ORDER BY value DESC, label
+                LIMIT 12
+            """,
+        }
+        with self.driver.session() as session:
+            total_record = session.run(
+                "MATCH (employee:Employee) RETURN count(employee) AS total"
+            ).single()
+            result = {
+                "total_employees": int(total_record["total"]) if total_record else 0,
+            }
+            for name, query in queries.items():
+                result[name] = [
+                    {"label": str(row["label"]), "value": float(row["value"])}
+                    for row in session.run(query).data()
+                ]
+            result["salary_by_department"] = []
+            if include_salary:
+                salary_rows = session.run(
+                    """
+                    MATCH (employee:Employee)-[:WORKS_FOR]->(department:Department)
+                    WHERE employee.salary_lpa IS NOT NULL
+                    RETURN coalesce(department.name, 'Unassigned') AS label,
+                           avg(employee.salary_lpa) AS value
+                    ORDER BY value DESC, label
+                    """
+                ).data()
+                result["salary_by_department"] = [
+                    {"label": str(row["label"]), "value": float(row["value"])}
+                    for row in salary_rows
+                ]
+        return result
+
     def search_with_scores(
         self,
         query: str,
@@ -62,7 +138,16 @@ class EmployeeVectorStore:
         include_sensitive: bool = False,
     ) -> list[tuple[Document, float]]:
         """Find employees using semantic relevance, keywords, and graph filters."""
-        query_vector = self.embeddings.embed_query(query)
+        query_vector: list[float] | None = None
+        try:
+            query_vector = self.embeddings.embed_query(query)
+        except Exception as error:
+            # Employee lookup is hybrid: Neo4j full-text search and exact graph
+            # filters remain available even when the embedding service is down.
+            logger.warning(
+                "Employee embedding lookup failed; using keyword-only retrieval: %s",
+                error,
+            )
         filters = filters or {}
         # Only an explicit API `skills` filter is exact. Natural-language skill
         # phrases remain semantic so related skills can still be retrieved.
@@ -136,7 +221,11 @@ class EmployeeVectorStore:
             "skills": requested_skills,
         }
         with self.driver.session() as session:
-            vector_records = session.run(vector_cypher, **parameters).data()
+            vector_records = (
+                session.run(vector_cypher, **parameters).data()
+                if query_vector is not None
+                else []
+            )
             keyword_records = session.run(keyword_cypher, **parameters).data()
 
         merged = {
@@ -157,9 +246,12 @@ class EmployeeVectorStore:
 
         results = []
         for record in merged.values():
-            score = 0.80 * max(record["vector_score"], 0.0) + 0.20 * record.get(
-                "keyword_score", 0.0
-            )
+            if query_vector is None:
+                score = record.get("keyword_score", 0.0)
+            else:
+                score = 0.80 * max(record["vector_score"], 0.0) + 0.20 * record.get(
+                    "keyword_score", 0.0
+                )
             document = self._to_document(record, include_sensitive)
             if self._matches_listed_skill(query, document):
                 score += 0.10

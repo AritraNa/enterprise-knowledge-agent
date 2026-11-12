@@ -1,4 +1,4 @@
-"""Embedding configuration for the OpenAI-compatible Ollama endpoint."""
+"""Embedding configuration kept independent from the chat-model endpoint."""
 
 import os
 
@@ -6,7 +6,7 @@ from langchain_openai import OpenAIEmbeddings
 
 
 def create_embeddings() -> OpenAIEmbeddings:
-    """Create embeddings through the endpoint configured in .env."""
+    """Create Ollama embeddings without inheriting the CHAT_* MLX settings."""
     base_url = os.getenv("OLLAMA_EMBED_BASE_URL")
     model = os.getenv("EMBEDDING_MODEL")
     if not base_url or not model:

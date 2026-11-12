@@ -1,6 +1,16 @@
 const page = document.body.dataset.page;
 const collection = document.body.dataset.collection;
 const operation = document.body.dataset.operation;
+const hasChatSession = operation === "ask" && !document.body.dataset.agent;
+const chatSessionStorageKey = hasChatSession ? `knowledge-agent:${collection}:session` : null;
+let chatSessionId = chatSessionStorageKey ? sessionStorage.getItem(chatSessionStorageKey) : null;
+
+if (chatSessionStorageKey && !chatSessionId) {
+  chatSessionId = typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  sessionStorage.setItem(chatSessionStorageKey, chatSessionId);
+}
 
 function setupFavicon() {
   if (document.head.querySelector('link[rel="icon"]')) return;
@@ -18,9 +28,11 @@ function setupSidebar() {
   if (!nav) return;
   const isHome = page === "home";
   const isCompliance = document.body.dataset.agent === "compliance";
+  const isComparison = page === "comparison";
+  const isObservability = page === "observability";
   const isIngest = operation === "upload";
   nav.setAttribute("aria-label", "Primary navigation");
-  nav.innerHTML = `<a class="${isHome ? "active" : ""}" href="/ui/">Knowledge Agent</a><a class="${isCompliance ? "active" : ""}" href="/ui/compliance.html">Compliance Agent</a><details class="nav-group"${isIngest ? " open" : ""}><summary>Ingest Docs</summary><div><a class="${collection === "policies" && isIngest ? "active" : ""}" href="/ui/policies-upload.html">Policy</a><a class="${collection === "employees" && isIngest ? "active" : ""}" href="/ui/employees-upload.html">Employee Data</a></div></details>`;
+  nav.innerHTML = `<a class="${isHome ? "active" : ""}" href="/ui/">Knowledge Agent</a><a class="${isCompliance ? "active" : ""}" href="/ui/compliance.html">Compliance Agent</a><a class="${isComparison ? "active" : ""}" href="/ui/policies-compare.html">Compare policies</a><a class="${isObservability ? "active" : ""}" href="/ui/observability.html">Observability</a><details class="nav-group"${isIngest ? " open" : ""}><summary>Ingest Docs</summary><div><a class="${collection === "policies" && isIngest ? "active" : ""}" href="/ui/policies-upload.html">Knowledge documents</a><a class="${collection === "employees" && isIngest ? "active" : ""}" href="/ui/employees-upload.html">Employee Data</a></div></details>`;
   const ingestMenu = nav.querySelector(".nav-group");
   ingestMenu.addEventListener("pointerenter", () => { ingestMenu.open = true; });
   ingestMenu.addEventListener("pointerleave", () => { ingestMenu.open = false; });
@@ -61,6 +73,48 @@ function appendChatMessage(content, sender = "assistant", type = "evidence") {
       message.scrollIntoView({ behavior: "smooth", block: "end" });
     });
   }
+  return message;
+}
+
+async function restoreChatSession() {
+  if (!chatSessionId || !hasChatSession) return;
+  try {
+    const response = await fetch(
+      `/v1/chat/sessions/${collection}/${encodeURIComponent(chatSessionId)}`,
+    );
+    if (!response.ok) return;
+    const session = await response.json();
+    if (!session.turns?.length) return;
+    document.querySelector("#operation-form")?.classList.remove("chat-composer-centered");
+    session.turns.forEach((turn) => {
+      appendChatMessage(turn.user, "user");
+      appendChatMessage(turn.assistant, "assistant");
+    });
+  } catch {
+    // A session can start normally even when restoration is unavailable.
+  }
+}
+
+async function startNewChat() {
+  if (!chatSessionStorageKey || !chatSessionId) return;
+  const previousSessionId = chatSessionId;
+  chatSessionId = typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  sessionStorage.setItem(chatSessionStorageKey, chatSessionId);
+  fetch(
+    `/v1/chat/sessions/${collection}/${encodeURIComponent(previousSessionId)}`,
+    { method: "DELETE" },
+  ).catch(() => {});
+  const thread = document.querySelector(".chat-thread");
+  thread?.querySelectorAll(".chat-message, .activity").forEach((element) => element.remove());
+  const result = thread?.querySelector("#result");
+  if (result) {
+    result.className = "result";
+    result.replaceChildren();
+  }
+  document.querySelector("#operation-form")?.classList.add("chat-composer-centered");
+  document.querySelector("#query")?.focus();
 }
 
 function animateDisclosure(details) {
@@ -123,7 +177,7 @@ function setupChatRoom() {
   const sendButton = form.querySelector("button");
   const isCompliance = document.body.dataset.agent === "compliance";
   query.placeholder = isCompliance
-    ? "Attach a PDF, then add a review focus (optional)…"
+    ? "Attach a document, then add a review focus (optional)…"
     : collection === "employees"
       ? "Ask a question about the employee directory. I’ll answer using the indexed evidence and include citations."
       : "Ask a question about company policies. I’ll answer using the indexed evidence and include citations.";
@@ -143,6 +197,19 @@ function setupChatRoom() {
   [main.querySelector(".breadcrumbs"), main.querySelector("h1"), main.querySelector(".lead")]
     .filter(Boolean)
     .forEach((element) => chatHeader.append(element));
+  if (hasChatSession) {
+    const sessionActions = document.createElement("div");
+    sessionActions.className = "chat-session-actions";
+    const status = document.createElement("span");
+    status.textContent = "Session memory active";
+    const newChatButton = document.createElement("button");
+    newChatButton.type = "button";
+    newChatButton.className = "new-chat-button";
+    newChatButton.textContent = "New chat";
+    newChatButton.addEventListener("click", startNewChat);
+    sessionActions.append(status, newChatButton);
+    chatHeader.append(sessionActions);
+  }
   main.insertBefore(chatHeader, panel);
   const updateChatHeader = () => {
     chatHeader.classList.toggle("is-scrolled", window.scrollY > 8);
@@ -157,7 +224,7 @@ function setupChatRoom() {
     const fileNote = form.querySelector(".form-note");
     if (fileInput && fileLabel) {
       fileLabel.className = "attachment-button";
-      fileLabel.setAttribute("aria-label", "Attach a PDF for compliance review");
+      fileLabel.setAttribute("aria-label", "Attach a document for compliance review");
       fileLabel.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>`;
       fileInput.className = "attachment-input";
       fileNote?.remove();
@@ -168,6 +235,7 @@ function setupChatRoom() {
 }
 
 setupChatRoom();
+restoreChatSession();
 
 function setupIngestionPage() {
   if (operation !== "upload") return;
@@ -325,11 +393,50 @@ function renderSourcePills(citations, headingText = "Sources") {
 
 function renderAnswer(data) {
   const wrapper = document.createElement("div");
+  const hasBarChart = data.chart?.type === "bar" && data.chart.points?.length;
+  const detailsMarker = "Additional oil details:";
+  const detailsIndex = hasBarChart ? data.answer.indexOf(detailsMarker) : -1;
+  const primaryAnswer = detailsIndex >= 0
+    ? data.answer.slice(0, detailsIndex).trimEnd()
+    : data.answer;
+  const additionalDetails = detailsIndex >= 0
+    ? data.answer.slice(detailsIndex).trim()
+    : "";
   const answer = document.createElement("div");
   answer.className = "answer";
-  answer.textContent = data.answer;
+  answer.textContent = primaryAnswer;
   wrapper.append(answer);
-  if (data.citations.length) wrapper.append(renderSourcePills(data.citations));
+  if (hasBarChart) {
+    const chart = document.createElement("section");
+    chart.className = "answer-chart";
+    chart.setAttribute("aria-label", data.chart.title);
+    const heading = document.createElement("h3");
+    heading.textContent = data.chart.title;
+    const plot = document.createElement("div");
+    plot.className = "bar-chart";
+    const decimals = data.chart.points.some((point) => !Number.isInteger(point.value)) ? 1 : 0;
+    renderBarChart(
+      plot,
+      data.chart.points,
+      { valueSuffix: data.chart.unit ? ` ${data.chart.unit}` : "", decimals },
+    );
+    const note = document.createElement("p");
+    note.className = "answer-chart-note";
+    const sourceIds = data.chart.citation_ids || [];
+    note.textContent = sourceIds.length
+      ? `Chart values are grounded in source${sourceIds.length === 1 ? "" : "s"} ${sourceIds.map((id) => `[${id}]`).join(" ")}.`
+      : "Chart values are grounded in the cited evidence below.";
+    chart.append(heading, plot, note);
+    wrapper.append(chart);
+  }
+  if (additionalDetails) {
+    const details = document.createElement("section");
+    details.className = "answer answer-details";
+    details.setAttribute("aria-label", "Additional oil details");
+    details.textContent = additionalDetails;
+    wrapper.append(details);
+  }
+  if (data.citations?.length) wrapper.append(renderSourcePills(data.citations));
   const copy = document.createElement("button");
   copy.className = "text-button copy-button";
   copy.type = "button";
@@ -345,6 +452,68 @@ function renderAnswer(data) {
   });
   wrapper.append(copy);
   return wrapper;
+}
+
+async function renderStreamingAnswer(response, activity) {
+  if (!response.body) throw new Error("Streaming is unavailable in this browser.");
+  const wrapper = document.createElement("div");
+  const answer = document.createElement("div");
+  answer.className = "answer";
+  wrapper.append(answer);
+  const message = appendChatMessage(wrapper, "assistant", "evidence");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finalEvent = null;
+  let streamedAnswer = "";
+
+  const updateVisibleStream = () => {
+    const marker = "BAR_CHART_JSON:";
+    const markerIndex = streamedAnswer.indexOf(marker);
+    if (markerIndex >= 0) {
+      answer.textContent = streamedAnswer.slice(0, markerIndex).trimEnd();
+      return;
+    }
+    let hiddenSuffixLength = 0;
+    for (let length = 1; length < marker.length; length += 1) {
+      if (streamedAnswer.endsWith(marker.slice(0, length))) hiddenSuffixLength = length;
+    }
+    answer.textContent = hiddenSuffixLength
+      ? streamedAnswer.slice(0, -hiddenSuffixLength)
+      : streamedAnswer;
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const event = JSON.parse(line);
+      if (event.type === "error") throw new Error(event.detail);
+      if (event.type === "token") {
+        streamedAnswer += event.content;
+        updateVisibleStream();
+        activity.remove();
+        message?.scrollIntoView({ behavior: "smooth", block: "end" });
+      } else if (event.type === "done") {
+        finalEvent = event;
+      }
+    }
+    if (done) break;
+  }
+  if (buffer.trim()) {
+    const event = JSON.parse(buffer);
+    if (event.type === "error") throw new Error(event.detail);
+    if (event.type === "done") finalEvent = event;
+  }
+  if (!finalEvent) throw new Error("The answer stream ended unexpectedly.");
+  if (finalEvent.session_id && chatSessionStorageKey) {
+    chatSessionId = finalEvent.session_id;
+    sessionStorage.setItem(chatSessionStorageKey, chatSessionId);
+  }
+  wrapper.replaceChildren(...renderAnswer(finalEvent).childNodes);
 }
 
 function renderComplianceReview(data) {
@@ -388,13 +557,13 @@ function enhanceFileInput(form) {
       : isChatAttachment ? "No document attached." : "Choose a file to begin.";
     attachmentButton?.classList.toggle("has-file", Boolean(file));
     if (file) attachmentButton?.setAttribute("aria-label", `Attached ${file.name}. Choose another PDF`);
-    else attachmentButton?.setAttribute("aria-label", "Attach a PDF for compliance review");
+    else attachmentButton?.setAttribute("aria-label", "Attach a document for compliance review");
   });
   return () => {
     input.value = "";
     status.textContent = isChatAttachment ? "No document attached." : "Choose a file to begin.";
     attachmentButton?.classList.remove("has-file");
-    attachmentButton?.setAttribute("aria-label", "Attach a PDF for compliance review");
+    attachmentButton?.setAttribute("aria-label", "Attach a document for compliance review");
   };
 }
 
@@ -483,6 +652,116 @@ async function loadUploadedFiles() {
   }
 }
 
+function renderBarChart(container, points, { valueSuffix = "", decimals = 0 } = {}) {
+  container.replaceChildren();
+  if (!points?.length) {
+    const empty = document.createElement("p");
+    empty.className = "chart-empty";
+    empty.textContent = "No chartable values are available yet.";
+    container.append(empty);
+    return;
+  }
+  const maximum = Math.max(...points.map((point) => Number(point.value) || 0), 1);
+  container.setAttribute("role", "img");
+  container.setAttribute(
+    "aria-label",
+    points.map((point) => `${point.label}: ${Number(point.value).toFixed(decimals)}${valueSuffix}`).join(", "),
+  );
+  points.forEach((point) => {
+    const row = document.createElement("div");
+    row.className = "bar-row";
+    const heading = document.createElement("div");
+    heading.className = "bar-heading";
+    const label = document.createElement("span");
+    label.textContent = point.label;
+    label.title = point.label;
+    const value = document.createElement("strong");
+    value.textContent = `${Number(point.value).toFixed(decimals)}${valueSuffix}`;
+    heading.append(label, value);
+    const track = document.createElement("div");
+    track.className = "bar-track";
+    const bar = document.createElement("div");
+    bar.className = "bar-fill";
+    bar.style.width = `${Math.max((Number(point.value) / maximum) * 100, 2)}%`;
+    track.append(bar);
+    row.append(heading, track);
+    container.append(row);
+  });
+}
+
+async function loadEmployeeAnalytics(hrApiKey = "") {
+  if (collection !== "employees" || operation !== "upload") return;
+  const status = document.querySelector("[data-analytics-status]");
+  const summary = document.querySelector("[data-analytics-summary]");
+  const grid = document.querySelector("[data-analytics-grid]");
+  const salaryStatus = document.querySelector("[data-salary-chart-status]");
+  const salaryChart = document.querySelector('[data-chart="salary_by_department"]');
+  if (!status || !summary || !grid) return;
+  status.textContent = hrApiKey ? "Authorizing compensation analytics…" : "Loading workforce data…";
+  const headers = hrApiKey ? { "X-API-Key": hrApiKey } : {};
+  try {
+    const response = await fetch("/v1/employees/analytics", { headers });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(apiError(data));
+    summary.replaceChildren(
+      metricNode("Employees", data.total_employees || 0),
+      metricNode("Departments", data.departments?.length || 0),
+      metricNode("Locations", data.locations?.length || 0),
+      metricNode("Recorded skills", data.skills?.length || 0),
+    );
+    for (const dimension of ["departments", "locations", "experience", "skills"]) {
+      const chart = document.querySelector(`[data-chart="${dimension}"]`);
+      if (chart) renderBarChart(chart, data[dimension]);
+    }
+    summary.hidden = false;
+    grid.hidden = false;
+    status.textContent = data.total_employees
+      ? `Charts reflect ${data.total_employees} indexed employee record${data.total_employees === 1 ? "" : "s"}.`
+      : "Upload employee data to populate the charts.";
+    if (hrApiKey && salaryChart && salaryStatus) {
+      if (!data.salary_authorized) {
+        salaryChart.hidden = true;
+        salaryStatus.textContent = "The HR API key was not accepted.";
+      } else {
+        renderBarChart(
+          salaryChart,
+          data.salary_by_department,
+          { valueSuffix: " LPA", decimals: 1 },
+        );
+        salaryChart.hidden = false;
+        salaryStatus.textContent = data.salary_by_department?.length
+          ? "Authorized aggregate view. Individual salaries remain hidden."
+          : "No normalized salary values are available for this chart.";
+      }
+    }
+  } catch (error) {
+    status.textContent = error.message || "Workforce analytics could not be loaded.";
+    if (hrApiKey && salaryStatus) salaryStatus.textContent = status.textContent;
+  }
+}
+
+function setupEmployeeAnalytics() {
+  if (collection !== "employees" || operation !== "upload") return;
+  document.querySelector("[data-analytics-refresh]")?.addEventListener("click", () => {
+    loadEmployeeAnalytics();
+  });
+  document.querySelector("[data-salary-chart-form]")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const input = event.currentTarget.querySelector("input[type=password]");
+    const key = input.value.trim();
+    const status = document.querySelector("[data-salary-chart-status]");
+    if (!key) {
+      status.textContent = "Enter an authorized HR API key first.";
+      input.focus();
+      return;
+    }
+    loadEmployeeAnalytics(key);
+  });
+  loadEmployeeAnalytics();
+}
+
+setupEmployeeAnalytics();
+
 if (page === "operation") {
   const form = document.querySelector("#operation-form");
   const button = form.querySelector("button");
@@ -509,7 +788,7 @@ if (page === "operation") {
         response = await fetch(`/v1/${collection}/upload`, { method: "POST", body: formData });
       } else if (document.body.dataset.agent === "compliance") {
         const file = form.querySelector("input[type=file]").files[0];
-        if (!file) throw new Error("Choose a PDF to review.");
+        if (!file) throw new Error("Choose a document to review.");
         const instructions = form.querySelector("textarea").value.trim();
         appendChatMessage(
           `${file.name}${instructions ? `\n${instructions}` : ""}`,
@@ -535,17 +814,37 @@ if (page === "operation") {
         const hrApiKey = form.querySelector("#hr-api-key")?.value.trim();
         const headers = { "Content-Type": "application/json" };
         if (hrApiKey) headers["X-API-Key"] = hrApiKey;
-        response = await fetch(`/v1/${collection}/${operation}`, {
+        const endpoint = operation === "ask" && collection === "policies"
+          ? "/v1/policies/ask/stream"
+          : `/v1/${collection}/${operation}`;
+        response = await fetch(endpoint, {
           method: "POST",
           headers,
-          body: JSON.stringify({ query, limit }),
+          body: JSON.stringify({
+            query,
+            limit,
+            ...(operation === "ask" && chatSessionId ? { session_id: chatSessionId } : {}),
+          }),
         });
+        if (operation === "ask" && collection === "policies") {
+          if (!response.ok) {
+            const errorData = await response.json().catch(() => ({}));
+            throw new Error(apiError(errorData));
+          }
+          await renderStreamingAnswer(response, activity);
+          return;
+        }
       }
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(apiError(data));
+      if (data.session_id && chatSessionStorageKey) {
+        chatSessionId = data.session_id;
+        sessionStorage.setItem(chatSessionStorageKey, chatSessionId);
+      }
       if (operation === "upload") {
         showResult(`Indexed ${data.records_indexed} ${collection === "policies" ? "policy chunks" : "employee records"} from ${data.filename}.`);
         loadUploadedFiles();
+        loadEmployeeAnalytics();
         if (response.status === 201) clearFileInput();
       } else if (operation === "search") {
         showResult(renderSearch(data), "evidence");
@@ -562,3 +861,218 @@ if (page === "operation") {
     }
   });
 }
+
+function metricNode(label, value, tone = "") {
+  const item = document.createElement("div");
+  item.className = `metric-value ${tone}`.trim();
+  const number = document.createElement("strong");
+  number.textContent = value;
+  const caption = document.createElement("span");
+  caption.textContent = label;
+  item.append(number, caption);
+  return item;
+}
+
+async function setupPolicyComparison() {
+  if (page !== "comparison") return;
+  const form = document.querySelector("#comparison-form");
+  const older = document.querySelector("#older-document");
+  const newer = document.querySelector("#newer-document");
+  const status = document.querySelector("#comparison-status");
+  const results = document.querySelector("#comparison-results");
+  const summary = document.querySelector("#comparison-summary");
+  const list = document.querySelector("#clause-list");
+  try {
+    const response = await fetch("/v1/policies/uploads");
+    if (!response.ok) throw new Error("Uploaded documents could not be loaded.");
+    const uploads = await response.json();
+    if (uploads.length < 2) {
+      status.textContent = "Upload at least two document versions before comparing them.";
+      form.querySelector("button").disabled = true;
+      return;
+    }
+    for (const upload of uploads) {
+      for (const select of [older, newer]) {
+        const option = document.createElement("option");
+        option.value = upload.upload_id;
+        option.textContent = upload.display_name;
+        select.append(option);
+      }
+    }
+    newer.selectedIndex = 0;
+    older.selectedIndex = 1;
+  } catch (error) {
+    status.textContent = error.message;
+    return;
+  }
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (older.value === newer.value) {
+      status.textContent = "Choose two different document versions.";
+      return;
+    }
+    const button = form.querySelector("button");
+    button.disabled = true;
+    status.textContent = "Comparing clauses…";
+    results.hidden = true;
+    try {
+      const response = await fetch("/v1/policies/compare", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          older_upload_id: older.value,
+          newer_upload_id: newer.value,
+          include_unchanged: document.querySelector("#include-unchanged").checked,
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(apiError(data));
+      summary.replaceChildren(
+        metricNode("Added", data.summary.added, "positive"),
+        metricNode("Modified", data.summary.modified, "warning"),
+        metricNode("Removed", data.summary.removed, "negative"),
+        metricNode("Unchanged", data.summary.unchanged),
+      );
+      list.replaceChildren();
+      for (const clause of data.clauses) {
+        const article = document.createElement("article");
+        article.className = `clause-change clause-${clause.status}`;
+        const header = document.createElement("header");
+        const badge = document.createElement("span");
+        badge.className = "change-status";
+        badge.textContent = clause.status;
+        const heading = document.createElement("h2");
+        heading.textContent = clause.new_section || clause.old_section || "Untitled clause";
+        header.append(badge, heading);
+        article.append(header);
+        const columns = document.createElement("div");
+        columns.className = "clause-columns";
+        for (const [label, text] of [["Older", clause.old_text], ["Newer", clause.new_text]]) {
+          const column = document.createElement("section");
+          const title = document.createElement("h3");
+          title.textContent = label;
+          const content = document.createElement("pre");
+          content.textContent = text || `No ${label.toLowerCase()} clause`;
+          column.append(title, content);
+          columns.append(column);
+        }
+        article.append(columns);
+        if (clause.diff?.length) {
+          const details = document.createElement("details");
+          const disclosure = document.createElement("summary");
+          disclosure.textContent = "Show line-level diff";
+          const diff = document.createElement("pre");
+          diff.className = "line-diff";
+          diff.textContent = clause.diff.join("\n");
+          details.append(disclosure, diff);
+          article.append(details);
+        }
+        list.append(article);
+      }
+      status.textContent = `${data.clauses.length} clause result${data.clauses.length === 1 ? "" : "s"} from ${data.older_document} to ${data.newer_document}.`;
+      results.hidden = false;
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
+async function setupObservability() {
+  if (page !== "observability") return;
+  const form = document.querySelector("#observability-form");
+  const status = document.querySelector("#metrics-status");
+  const results = document.querySelector("#metrics-results");
+  const summary = document.querySelector("#metrics-summary");
+  const routes = document.querySelector("#route-metrics");
+  const events = document.querySelector("#recent-events");
+  const load = async () => {
+    status.textContent = "Loading performance history…";
+    results.hidden = true;
+    const adminKey = document.querySelector("#metrics-admin-key").value.trim();
+    const headers = adminKey ? { "X-Admin-Key": adminKey } : {};
+    try {
+      const hours = document.querySelector("#metrics-hours").value;
+      const [summaryResponse, eventsResponse] = await Promise.all([
+        fetch(`/v1/observability/summary?hours=${hours}`, { headers }),
+        fetch("/v1/observability/events?limit=60", { headers }),
+      ]);
+      const summaryData = await summaryResponse.json().catch(() => ({}));
+      if (!summaryResponse.ok) throw new Error(apiError(summaryData));
+      const eventData = await eventsResponse.json().catch(() => ([]));
+      if (!eventsResponse.ok) throw new Error(apiError(eventData));
+      const errorRate = summaryData.requests
+        ? `${((summaryData.errors / summaryData.requests) * 100).toFixed(1)}%`
+        : "0.0%";
+      summary.replaceChildren(
+        metricNode("Requests", summaryData.requests || 0),
+        metricNode("Average latency", `${Math.round(summaryData.average_duration_ms || 0)} ms`),
+        metricNode("Maximum latency", `${Math.round(summaryData.maximum_duration_ms || 0)} ms`),
+        metricNode("Server error rate", errorRate, summaryData.errors ? "negative" : "positive"),
+      );
+      routes.replaceChildren();
+      for (const route of summaryData.routes || []) {
+        const row = document.createElement("div");
+        row.className = "data-row";
+        const name = document.createElement("strong");
+        name.textContent = route.route;
+        const detail = document.createElement("span");
+        detail.textContent = `${route.requests} requests · ${Math.round(route.average_duration_ms)} ms avg · ${route.errors} errors`;
+        row.append(name, detail);
+        routes.append(row);
+      }
+      events.replaceChildren();
+      for (const item of eventData) {
+        const row = document.createElement("div");
+        row.className = "data-row";
+        const name = document.createElement("strong");
+        name.textContent = `${item.method} ${item.route}`;
+        const detail = document.createElement("span");
+        detail.textContent = `${item.status_code} · ${Math.round(item.duration_ms)} ms · ${new Date(item.created_at * 1000).toLocaleString()}`;
+        row.append(name, detail);
+        events.append(row);
+      }
+      status.textContent = `Metrics retained in SQLite for the selected ${hours}-hour window.`;
+      results.hidden = false;
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  };
+  form.addEventListener("submit", (event) => { event.preventDefault(); load(); });
+  load();
+}
+
+setupPolicyComparison();
+setupObservability();
+
+function setupWebsiteIngestion() {
+  const form = document.querySelector("#website-form");
+  if (!form) return;
+  const input = form.querySelector("#website-url");
+  const button = form.querySelector("button");
+  const status = form.querySelector("#website-status");
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    button.disabled = true;
+    status.textContent = "Downloading and indexing the public page…";
+    try {
+      const response = await fetch("/v1/knowledge/websites", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: input.value.trim() }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(apiError(data));
+      status.textContent = `Indexed ${data.records_indexed} chunks from ${data.filename}.`;
+      input.value = "";
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
+setupWebsiteIngestion();

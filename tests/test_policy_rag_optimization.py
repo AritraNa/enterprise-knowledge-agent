@@ -44,6 +44,37 @@ def result(content, page, section, score):
 
 
 class PolicyRAGOptimizationTests(unittest.TestCase):
+    def test_service_interval_chart_is_extracted_without_model_arithmetic(self):
+        evidence = [
+            {
+                "citation_id": 1,
+                "source_document": "hunter.pdf",
+                "section": "Service record",
+                "page": 102,
+                "content": (
+                    "1. 1st Free service: 500 km / 45 Days\n"
+                    "2. 2nd Free service - 5,000 kms / 6 Months\n"
+                    "3. 3rd Free service* 10,000 km / 12 Months\n"
+                    "4. 4th Free service — 15,000 km / 18 Months"
+                ),
+                "score": 1.0,
+            }
+        ]
+
+        chart = PolicyRAGWorkflow._policy_chart_from_evidence(
+            "Create a bar chart of service intervals", evidence
+        )
+
+        self.assertEqual(
+            chart["points"],
+            [
+                {"label": "1st service", "value": 500.0},
+                {"label": "2nd service", "value": 5000.0},
+                {"label": "3rd service", "value": 10000.0},
+                {"label": "4th service", "value": 15000.0},
+            ],
+        )
+
     def test_requested_bar_chart_payload_is_validated_and_removed_from_answer(self):
         answer, chart = PolicyRAGWorkflow._extract_bar_chart(
             "Create a bar chart of service intervals",
@@ -58,6 +89,91 @@ class PolicyRAGOptimizationTests(unittest.TestCase):
         self.assertNotIn("BAR_CHART_JSON", answer)
         self.assertEqual(chart["type"], "bar")
         self.assertEqual(chart["points"][1]["value"], 5000.0)
+
+    def test_requested_bar_chart_is_recovered_from_cited_lines_without_json(self):
+        answer, chart = PolicyRAGWorkflow._extract_bar_chart(
+            "Create a bar chart of service intervals",
+            (
+                "Label: 450 km [1]\n"
+                "Label: 4,900 km [1]\n"
+                "Label: 5,000 km [1]\n"
+                "Label: 9,900 km [1]\n"
+                "Label: 14,900 km [1]\n"
+                "Label: 15,000 km [1]\n"
+                "Label: 18,000 km [1]\n"
+                "Label: 30,000 km [1]"
+            ),
+        )
+
+        self.assertEqual(answer.splitlines()[0], "Label: 450 km [1]")
+        self.assertEqual(chart["title"], "Service intervals")
+        self.assertEqual(chart["unit"], "km")
+        self.assertEqual(chart["points"][0]["label"], "Interval 1")
+        self.assertEqual(chart["points"][1]["value"], 4900.0)
+        self.assertEqual(chart["points"][-1]["value"], 30000.0)
+        grounded = PolicyRAGWorkflow._ground_chart(
+            chart,
+            [
+                {
+                    "citation_id": 1,
+                    "source_document": "manual.pdf",
+                    "section": "Service schedule",
+                    "page": 1,
+                    "content": answer,
+                    "score": 1.0,
+                }
+            ],
+        )
+        self.assertIsNotNone(grounded)
+        self.assertEqual(grounded["citation_ids"], [1])
+
+    def test_duplicate_json_labels_fall_back_to_cited_lines(self):
+        answer, chart = PolicyRAGWorkflow._extract_bar_chart(
+            "Plot engine-oil replacement intervals in kilometres.",
+            (
+                "Label: 500 km [1]\nLabel: 10,000 km [1]\n"
+                'BAR_CHART_JSON: {"title":"Engine-oil replacement intervals",'
+                '"unit":"km","points":[{"label":"Label","value":500},'
+                '{"label":"Label","value":10000}]}'
+            ),
+        )
+
+        self.assertNotIn("BAR_CHART_JSON", answer)
+        self.assertEqual([point["value"] for point in chart["points"]], [500, 10000])
+
+    def test_engine_oil_chart_uses_only_replacement_intervals(self):
+        evidence = [
+            {
+                "citation_id": 1,
+                "source_document": "manual.pdf",
+                "section": "Maintenance schedule",
+                "page": 1,
+                "content": (
+                    "Engine oil: replace at 500; 10,000; 20,000; 30,000; "
+                    "40,000; 50,000 km (1.5, 12, 24, 36, 48, and 60 months). "
+                    "Inspect at 5,000; 15,000; 25,000 km."
+                ),
+                "score": 1.0,
+            }
+        ]
+
+        chart = PolicyRAGWorkflow._policy_chart_from_evidence(
+            "Plot engine-oil replacement intervals in kilometres.", evidence
+        )
+
+        self.assertEqual(
+            [point["value"] for point in chart["points"]],
+            [500, 10000, 20000, 30000, 40000, 50000],
+        )
+        self.assertEqual(chart["title"], "Engine-oil replacement intervals")
+
+    def test_uncited_numeric_lines_are_not_recovered_as_a_chart(self):
+        _, chart = PolicyRAGWorkflow._extract_bar_chart(
+            "Create a bar chart of service intervals",
+            "First: 450 km\nSecond: 4,900 km",
+        )
+
+        self.assertIsNone(chart)
 
     def test_chart_payload_is_ignored_when_question_does_not_request_chart(self):
         answer = (
@@ -104,6 +220,15 @@ class PolicyRAGOptimizationTests(unittest.TestCase):
 
         self.assertEqual(len(queries), 2)
         self.assertIn("front fork oil", queries[1])
+
+    def test_service_interval_chart_adds_service_record_query(self):
+        queries = PolicyRAGWorkflow._retrieval_queries(
+            "Create a bar chart of service intervals"
+        )
+
+        self.assertEqual(len(queries), 2)
+        self.assertIn("1st free service", queries[1])
+        self.assertIn("3rd free service", queries[1])
 
     def test_follow_up_retrieval_includes_recent_session_context(self):
         question = PolicyRAGWorkflow._contextualized_question(

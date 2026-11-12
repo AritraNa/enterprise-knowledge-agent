@@ -23,6 +23,38 @@ class _ChartModel:
 
 
 class EmployeeRAGTests(unittest.TestCase):
+    def test_skill_chart_merges_spacing_and_case_aliases(self):
+        evidence = [
+            {
+                "citation_id": 1,
+                "source_document": "Employee directory",
+                "section": "Employee 1",
+                "page": 0,
+                "content": "Employee: One\nSkills: Power BI, Python",
+                "score": 1.0,
+            },
+            {
+                "citation_id": 2,
+                "source_document": "Employee directory",
+                "section": "Employee 2",
+                "page": 0,
+                "content": "Employee: Two\nSkills: PowerBi, python",
+                "score": 1.0,
+            },
+        ]
+
+        chart = EmployeeRAGWorkflow._employee_chart_from_evidence(
+            "Show the most common skills as a bar chart", evidence
+        )
+
+        self.assertEqual(
+            chart["points"],
+            [
+                {"label": "Power BI", "value": 2.0},
+                {"label": "Python", "value": 2.0},
+            ],
+        )
+
     def test_location_chart_can_be_filtered_by_skill(self):
         evidence = [
             {

@@ -1,31 +1,56 @@
+import json
+import logging
 import os
 import secrets
 from hashlib import sha256
 from pathlib import Path
+from time import perf_counter
 from typing import Annotated, Literal
 from uuid import uuid4
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile, status
+from fastapi import (
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Request,
+    UploadFile,
+    status,
+)
 from pydantic import BaseModel, Field
 from fastapi.staticfiles import StaticFiles
+from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.graph.neo4j_client import Neo4jStore
 from app.graph.repository import EmployeeRepository, IngestionJobRepository
+from app.agents.actions import AGENT_TOOL_SCHEMAS, AgentActionStore
+from app.ingestion.document_importer import (
+    SUPPORTED_DOCUMENT_EXTENSIONS,
+    KnowledgeDocumentImporter,
+)
 from app.ingestion.employee_importer import EmployeeImporter
-from app.ingestion.policy_pdf_importer import PolicyPDFImporter
+from app.ingestion.web_importer import download_public_web_page
+from app.observability.metrics import MetricsStore
 from app.retrieval.employee_vector_store import EmployeeVectorStore
 from app.retrieval.policy_vector_store import PolicyVectorStore
 from app.workflows.employee_rag import EmployeeRAGWorkflow
 from app.workflows.compliance_review import ComplianceReviewWorkflow
 from app.workflows.policy_rag import PolicyRAGWorkflow
+from app.workflows.chat_sessions import ChatSessionStore
+from app.workflows.chat_model import build_chat_model
+from app.workflows.policy_comparison import PolicyVersionComparator
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 POLICY_UPLOAD_DIR = Path("data/uploads/policies")
 EMPLOYEE_UPLOAD_DIR = Path("data/uploads/employees")
 COMPLIANCE_UPLOAD_DIR = Path("data/uploads/compliance-reviews")
+WEB_UPLOAD_DIR = Path("data/uploads/websites")
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
 
 app = FastAPI(
@@ -42,12 +67,44 @@ _employee_vector_store = EmployeeVectorStore()
 _policy_workflow = PolicyRAGWorkflow(vector_store=_policy_vector_store)
 _employee_workflow = EmployeeRAGWorkflow(vector_store=_employee_vector_store)
 _compliance_workflow = ComplianceReviewWorkflow(vector_store=_policy_vector_store)
+_chat_sessions = ChatSessionStore()
+_metrics = MetricsStore()
+_agent_actions = AgentActionStore()
+_policy_comparator = PolicyVersionComparator()
 
 
 @app.on_event("shutdown")
 def close_vector_store_drivers() -> None:
     _policy_vector_store.driver.close()
     _employee_vector_store.driver.close()
+    _chat_sessions.close()
+    _metrics.close()
+    _agent_actions.close()
+
+
+@app.middleware("http")
+async def record_request_metrics(request: Request, call_next):
+    started = perf_counter()
+    status_code = 500
+    error_type = None
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        return response
+    except Exception as error:
+        error_type = type(error).__name__
+        raise
+    finally:
+        if request.url.path.startswith("/v1/") and not request.url.path.startswith(
+            "/v1/observability"
+        ):
+            _metrics.record(
+                route=request.url.path,
+                method=request.method,
+                status_code=status_code,
+                duration_ms=(perf_counter() - started) * 1000,
+                error_type=error_type,
+            )
 
 
 class QueryRequest(BaseModel):
@@ -56,6 +113,9 @@ class QueryRequest(BaseModel):
 
 
 class PolicyQueryRequest(QueryRequest):
+    session_id: str | None = Field(
+        default=None, min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"
+    )
     policy_type: str | None = None
     owner_department: str | None = None
     status: str | None = "active"
@@ -63,6 +123,9 @@ class PolicyQueryRequest(QueryRequest):
 
 
 class EmployeeQueryRequest(QueryRequest):
+    session_id: str | None = Field(
+        default=None, min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"
+    )
     department: str | None = None
     location: str | None = None
     job_title: str | None = None
@@ -91,10 +154,46 @@ class Citation(BaseModel):
     page: int | None = None
 
 
+class ChartPoint(BaseModel):
+    label: str
+    value: float
+
+
+class BarChartResponse(BaseModel):
+    type: Literal["bar"] = "bar"
+    title: str
+    unit: str | None = None
+    points: list[ChartPoint]
+    citation_ids: list[int] = Field(default_factory=list)
+
+
 class AskResponse(BaseModel):
     collection: Literal["policies", "employees"]
+    session_id: str
     answer: str
     citations: list[Citation]
+    chart: BarChartResponse | None = None
+
+
+class EmployeeAnalyticsResponse(BaseModel):
+    total_employees: int
+    departments: list[ChartPoint]
+    locations: list[ChartPoint]
+    experience: list[ChartPoint]
+    skills: list[ChartPoint]
+    salary_by_department: list[ChartPoint] = Field(default_factory=list)
+    salary_authorized: bool = False
+
+
+class ChatTurnResponse(BaseModel):
+    user: str
+    assistant: str
+
+
+class ChatSessionResponse(BaseModel):
+    collection: Literal["policies", "employees"]
+    session_id: str
+    turns: list[ChatTurnResponse]
 
 
 class IngestResponse(BaseModel):
@@ -122,6 +221,58 @@ class ComplianceReviewResponse(BaseModel):
     citations: list[Citation]
 
 
+class WebsiteIngestRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=2_048)
+    policy_type: str = Field(default="Web")
+    owner_department: str | None = None
+    effective_date: str | None = None
+    version: str | None = None
+
+
+class PolicyCompareRequest(BaseModel):
+    older_upload_id: str = Field(pattern=r"^[A-Za-z0-9]+$")
+    newer_upload_id: str = Field(pattern=r"^[A-Za-z0-9]+$")
+    include_unchanged: bool = False
+
+
+class ClauseDifferenceResponse(BaseModel):
+    status: Literal["added", "removed", "modified", "unchanged"]
+    old_section: str | None
+    new_section: str | None
+    old_text: str | None
+    new_text: str | None
+    similarity: float
+    diff: list[str]
+
+
+class PolicyComparisonResponse(BaseModel):
+    older_document: str
+    newer_document: str
+    summary: dict[str, int]
+    clauses: list[ClauseDifferenceResponse]
+
+
+class AgentActionRequest(BaseModel):
+    tool: Literal[
+        "search_policies",
+        "search_employees",
+        "list_policy_uploads",
+        "compare_policy_versions",
+        "delete_policy_upload",
+    ]
+    arguments: dict = Field(default_factory=dict)
+    requested_by: str | None = Field(default=None, max_length=200)
+
+
+class AgentApprovalRequest(BaseModel):
+    approved_by: str = Field(min_length=1, max_length=200)
+
+
+class AgentRunRequest(BaseModel):
+    instruction: str = Field(min_length=1, max_length=2_000)
+    requested_by: str | None = Field(default=None, max_length=200)
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -133,13 +284,20 @@ def health() -> dict[str, str]:
     status_code=status.HTTP_201_CREATED,
 )
 async def upload_policy(
-    file: Annotated[UploadFile, File(description="A policy PDF")],
+    file: Annotated[
+        UploadFile,
+        File(
+            description="PDF, Word, email, HTML, text, spreadsheet, or SQLite knowledge source"
+        ),
+    ],
     policy_type: Annotated[str | None, Form()] = None,
     owner_department: Annotated[str | None, Form()] = None,
     effective_date: Annotated[str | None, Form()] = None,
     version: Annotated[str | None, Form()] = None,
 ) -> IngestResponse:
-    stored_path, original_name = await _save_upload(file, POLICY_UPLOAD_DIR, {".pdf"})
+    stored_path, original_name = await _save_upload(
+        file, POLICY_UPLOAD_DIR, SUPPORTED_DOCUMENT_EXTENSIONS
+    )
     try:
         records_indexed = await run_in_threadpool(
             _ingest_policy,
@@ -153,12 +311,49 @@ async def upload_policy(
     except Exception as error:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Unable to ingest the policy PDF: {error}",
+            detail=f"Unable to ingest the knowledge document: {error}",
         ) from error
 
     return IngestResponse(
         collection="policies",
         filename=original_name,
+        display_name=stored_path.name,
+        upload_id=_upload_id(stored_path),
+        stored_path=str(stored_path),
+        records_indexed=records_indexed,
+    )
+
+
+@app.post(
+    "/v1/knowledge/websites",
+    response_model=IngestResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def ingest_website(request: WebsiteIngestRequest) -> IngestResponse:
+    try:
+        stored_path, final_url = await run_in_threadpool(
+            download_public_web_page,
+            request.url,
+            WEB_UPLOAD_DIR,
+            max_bytes=MAX_UPLOAD_BYTES,
+        )
+        records_indexed = await run_in_threadpool(
+            _ingest_policy,
+            stored_path,
+            final_url,
+            request.policy_type,
+            request.owner_department,
+            request.effective_date,
+            request.version,
+        )
+    except Exception as error:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Unable to ingest the website: {error}",
+        ) from error
+    return IngestResponse(
+        collection="policies",
+        filename=final_url,
         display_name=stored_path.name,
         upload_id=_upload_id(stored_path),
         stored_path=str(stored_path),
@@ -197,7 +392,9 @@ async def upload_employees(
 
 @app.get("/v1/policies/uploads", response_model=list[UploadedFile])
 def list_policy_uploads() -> list[UploadedFile]:
-    return _list_uploads(POLICY_UPLOAD_DIR, {".pdf"})
+    return _list_uploads(
+        POLICY_UPLOAD_DIR, SUPPORTED_DOCUMENT_EXTENSIONS
+    ) + _list_uploads(WEB_UPLOAD_DIR, {".html"})
 
 
 @app.get("/v1/employees/uploads", response_model=list[UploadedFile])
@@ -208,9 +405,11 @@ def list_employee_uploads() -> list[UploadedFile]:
 @app.delete("/v1/policies/uploads/{upload_id}", response_model=DeletePolicyResponse)
 def delete_policy_upload(upload_id: str) -> DeletePolicyResponse:
     """Delete the stored PDF and its PolicyDocument graph, sections, and chunks."""
-    stored_path = _find_upload(POLICY_UPLOAD_DIR, {".pdf"}, upload_id)
+    stored_path = _find_policy_upload(upload_id)
     if stored_path is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Policy upload not found.")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Policy upload not found."
+        )
 
     try:
         records_removed = _policy_vector_store.delete_source(str(stored_path.resolve()))
@@ -265,8 +464,28 @@ def search_employees(
     )
 
 
+@app.get("/v1/employees/analytics", response_model=EmployeeAnalyticsResponse)
+def employee_analytics(
+    x_api_key: Annotated[str | None, Header()] = None,
+) -> EmployeeAnalyticsResponse:
+    include_salary = _can_view_sensitive_employee_data(x_api_key)
+    try:
+        result = _employee_vector_store.analytics(include_salary=include_salary)
+    except Exception as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Employee analytics service is unavailable: {error}",
+        ) from error
+    return EmployeeAnalyticsResponse(
+        **result,
+        salary_authorized=include_salary,
+    )
+
+
 @app.post("/v1/policies/ask", response_model=AskResponse)
 def ask_policies(request: PolicyQueryRequest) -> AskResponse:
+    session_id = _resolve_session_id(request.session_id)
+    history = _chat_sessions.history("policies", session_id)
     try:
         result = _policy_workflow.ask(
             request.query,
@@ -277,28 +496,88 @@ def ask_policies(request: PolicyQueryRequest) -> AskResponse:
                 "effective_date": request.effective_date,
                 "status": request.status,
             },
+            history=history,
         )
     except Exception as error:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Policy answer service is unavailable: {error}",
         ) from error
-    return _ask_response("policies", result)
+    _chat_sessions.add_turn("policies", session_id, request.query, result["answer"])
+    return _ask_response("policies", session_id, result)
+
+
+@app.post("/v1/policies/ask/stream")
+def stream_policy_answer(request: PolicyQueryRequest) -> StreamingResponse:
+    """Stream answer tokens as NDJSON and finish with citations and TTFT metrics."""
+    filters = {
+        "policy_type": request.policy_type,
+        "owner_department": request.owner_department,
+        "effective_date": request.effective_date,
+        "status": request.status,
+    }
+    session_id = _resolve_session_id(request.session_id)
+    history = _chat_sessions.history("policies", session_id)
+
+    def events():
+        started = perf_counter()
+        try:
+            for event in _policy_workflow.stream(
+                request.query, request.limit, filters=filters, history=history
+            ):
+                if event.get("type") == "done":
+                    event["session_id"] = session_id
+                    _chat_sessions.add_turn(
+                        "policies", session_id, request.query, event["answer"]
+                    )
+                    metrics = event.get("metrics", {})
+                    _metrics.record(
+                        route="rag.policy.stream",
+                        method="WORKFLOW",
+                        status_code=200,
+                        duration_ms=(perf_counter() - started) * 1000,
+                        ttft_ms=metrics.get("ttft_ms"),
+                        evidence_count=metrics.get("evidence_count"),
+                    )
+                yield json.dumps(event, separators=(",", ":")) + "\n"
+        except Exception as error:
+            logger.exception("Policy answer stream failed")
+            _metrics.record(
+                route="rag.policy.stream",
+                method="WORKFLOW",
+                status_code=500,
+                duration_ms=(perf_counter() - started) * 1000,
+                error_type=type(error).__name__,
+            )
+            yield json.dumps(
+                {
+                    "type": "error",
+                    "detail": f"Policy answer service is unavailable: {error}",
+                },
+                separators=(",", ":"),
+            ) + "\n"
+
+    return StreamingResponse(
+        events(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/v1/compliance/review", response_model=ComplianceReviewResponse)
 async def review_compliance_document(
     file: Annotated[
-        UploadFile, File(description="A document to compare with indexed policy PDFs")
+        UploadFile,
+        File(description="A supported document to compare with indexed policies"),
     ],
     instructions: Annotated[str | None, Form()] = None,
 ) -> ComplianceReviewResponse:
     stored_path, original_name = await _save_upload(
-        file, COMPLIANCE_UPLOAD_DIR, {".pdf"}
+        file, COMPLIANCE_UPLOAD_DIR, SUPPORTED_DOCUMENT_EXTENSIONS
     )
     try:
         candidate_chunks = await run_in_threadpool(
-            PolicyPDFImporter().load, stored_path, original_name
+            KnowledgeDocumentImporter().load, stored_path, original_name
         )
         result = await run_in_threadpool(
             _compliance_workflow.review,
@@ -332,16 +611,192 @@ def ask_employees(
     request: EmployeeQueryRequest,
     x_api_key: Annotated[str | None, Header()] = None,
 ) -> AskResponse:
+    session_id = _resolve_session_id(request.session_id)
+    history = _chat_sessions.history("employees", session_id)
     try:
         filters = _employee_filters(request)
         filters["include_sensitive"] = _can_view_sensitive_employee_data(x_api_key)
-        result = _employee_workflow.ask(request.query, request.limit, filters=filters)
+        result = _employee_workflow.ask(
+            request.query, request.limit, filters=filters, history=history
+        )
     except Exception as error:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Employee answer service is unavailable: {error}",
         ) from error
-    return _ask_response("employees", result)
+    _chat_sessions.add_turn("employees", session_id, request.query, result["answer"])
+    return _ask_response("employees", session_id, result)
+
+
+@app.get(
+    "/v1/chat/sessions/{collection}/{session_id}",
+    response_model=ChatSessionResponse,
+)
+def get_chat_session(
+    collection: Literal["policies", "employees"], session_id: str
+) -> ChatSessionResponse:
+    return ChatSessionResponse(
+        collection=collection,
+        session_id=session_id,
+        turns=_chat_sessions.history(collection, session_id),
+    )
+
+
+@app.delete("/v1/chat/sessions/{collection}/{session_id}", status_code=204)
+def clear_chat_session(
+    collection: Literal["policies", "employees"], session_id: str
+) -> None:
+    _chat_sessions.clear(collection, session_id)
+
+
+@app.post("/v1/policies/compare", response_model=PolicyComparisonResponse)
+def compare_policy_versions(request: PolicyCompareRequest) -> PolicyComparisonResponse:
+    older = _find_policy_upload(request.older_upload_id)
+    newer = _find_policy_upload(request.newer_upload_id)
+    if older is None or newer is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="One or both policy uploads were not found.",
+        )
+    all_clauses = _policy_comparator.compare(older, newer, include_unchanged=True)
+    summary = {name: 0 for name in ("added", "removed", "modified", "unchanged")}
+    for clause in all_clauses:
+        summary[clause["status"]] += 1
+    clauses = (
+        all_clauses
+        if request.include_unchanged
+        else [clause for clause in all_clauses if clause["status"] != "unchanged"]
+    )
+    return PolicyComparisonResponse(
+        older_document=older.name,
+        newer_document=newer.name,
+        summary=summary,
+        clauses=clauses,
+    )
+
+
+@app.get("/v1/observability/summary")
+def observability_summary(
+    hours: int = 24,
+    x_admin_key: Annotated[str | None, Header()] = None,
+) -> dict:
+    _require_admin_if_configured(x_admin_key)
+    return _metrics.summary(hours)
+
+
+@app.get("/v1/observability/events")
+def observability_events(
+    limit: int = 100,
+    x_admin_key: Annotated[str | None, Header()] = None,
+) -> list[dict]:
+    _require_admin_if_configured(x_admin_key)
+    return _metrics.recent(limit)
+
+
+@app.post("/v1/agent/actions")
+def create_agent_action(request: AgentActionRequest) -> dict:
+    try:
+        action = _agent_actions.create(
+            request.tool, request.arguments, request.requested_by
+        )
+        if action["status"] == "approved":
+            action = _execute_agent_action(action)
+        return action
+    except (KeyError, TypeError, ValueError) as error:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(error)
+        ) from error
+
+
+@app.post("/v1/agent/run")
+def run_agent(request: AgentRunRequest) -> dict:
+    """Let the configured model select allowlisted tools for one bounded task."""
+    try:
+        planner = build_chat_model().bind_tools(AGENT_TOOL_SCHEMAS)
+        plan = planner.invoke(
+            [
+                (
+                    "system",
+                    "You are an enterprise knowledge action planner. Use only the "
+                    "provided tools. Prefer read-only tools. Never claim a tool ran "
+                    "unless you call it. Deletion requires human approval.",
+                ),
+                ("human", request.instruction),
+            ]
+        )
+        tool_calls = list(getattr(plan, "tool_calls", []) or [])[:3]
+        if not tool_calls:
+            return {"message": str(plan.content), "actions": []}
+
+        actions = []
+        for call in tool_calls:
+            action = _agent_actions.create(
+                str(call["name"]), dict(call.get("args") or {}), request.requested_by
+            )
+            if action["status"] == "approved":
+                action = _execute_agent_action(action)
+            actions.append(action)
+
+        pending = [
+            action for action in actions if action["status"] == "pending_approval"
+        ]
+        if pending:
+            message = (
+                "The requested sensitive action is waiting for human approval. "
+                "No destructive tool has been executed."
+            )
+        else:
+            evidence = json.dumps(
+                [{"tool": item["tool"], "result": item["result"]} for item in actions],
+                default=str,
+            )[:12_000]
+            synthesis = build_chat_model().invoke(
+                [
+                    (
+                        "system",
+                        "Summarize the completed enterprise tool results. Use only the "
+                        "provided result data and do not invent facts.",
+                    ),
+                    (
+                        "human",
+                        f"Request: {request.instruction}\nTool results: {evidence}",
+                    ),
+                ]
+            )
+            message = str(synthesis.content)
+        return {"message": message, "actions": actions}
+    except Exception as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Agent tool planning is unavailable: {error}",
+        ) from error
+
+
+@app.get("/v1/agent/actions")
+def list_agent_actions(
+    limit: int = 100,
+    x_admin_key: Annotated[str | None, Header()] = None,
+) -> list[dict]:
+    _require_admin_if_configured(x_admin_key)
+    return _agent_actions.list(limit)
+
+
+@app.post("/v1/agent/actions/{action_id}/approve")
+def approve_agent_action(
+    action_id: str,
+    request: AgentApprovalRequest,
+    x_admin_key: Annotated[str | None, Header()] = None,
+) -> dict:
+    _require_admin(x_admin_key)
+    try:
+        action = _agent_actions.approve(action_id, request.approved_by)
+        return _execute_agent_action(action)
+    except KeyError as error:
+        raise HTTPException(
+            status_code=404, detail="Agent action not found."
+        ) from error
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 async def _save_upload(
@@ -421,6 +876,12 @@ def _find_upload(
     return None
 
 
+def _find_policy_upload(upload_id: str) -> Path | None:
+    return _find_upload(
+        POLICY_UPLOAD_DIR, SUPPORTED_DOCUMENT_EXTENSIONS, upload_id
+    ) or _find_upload(WEB_UPLOAD_DIR, {".html"}, upload_id)
+
+
 def _ingest_policy(
     path: Path,
     source_name: str,
@@ -429,7 +890,7 @@ def _ingest_policy(
     effective_date: str | None = None,
     version: str | None = None,
 ) -> int:
-    chunks = PolicyPDFImporter().load(path, source_name=source_name)
+    chunks = KnowledgeDocumentImporter().load(path, source_name=source_name)
     source_hash = sha256(path.read_bytes()).hexdigest()
     _policy_vector_store.replace_source(
         chunks,
@@ -440,6 +901,69 @@ def _ingest_policy(
         version=version,
     )
     return len(chunks)
+
+
+def _require_admin_if_configured(api_key: str | None) -> None:
+    if os.getenv("ADMIN_API_KEY"):
+        _require_admin(api_key)
+
+
+def _require_admin(api_key: str | None) -> None:
+    expected = os.getenv("ADMIN_API_KEY")
+    if not expected:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Set ADMIN_API_KEY before approving sensitive agent actions.",
+        )
+    if not api_key or not secrets.compare_digest(api_key, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="A valid X-Admin-Key header is required.",
+        )
+
+
+def _execute_agent_action(action: dict) -> dict:
+    tool = action["tool"]
+    arguments = action["arguments"]
+    try:
+        if tool == "search_policies":
+            query = str(arguments["query"]).strip()
+            limit = max(1, min(int(arguments.get("limit", 5)), 20))
+            filters = arguments.get("filters") or {"status": "active"}
+            result = [
+                _policy_search_result(document, score).model_dump()
+                for document, score in _policy_vector_store.search_with_scores(
+                    query, limit, filters=filters
+                )
+            ]
+        elif tool == "search_employees":
+            query = str(arguments["query"]).strip()
+            limit = max(1, min(int(arguments.get("limit", 5)), 20))
+            result = [
+                _employee_search_result(document, score).model_dump()
+                for document, score in _employee_vector_store.search_with_scores(
+                    query,
+                    limit,
+                    filters=arguments.get("filters") or {},
+                    include_sensitive=False,
+                )
+            ]
+        elif tool == "list_policy_uploads":
+            result = [item.model_dump() for item in list_policy_uploads()]
+        elif tool == "compare_policy_versions":
+            comparison = compare_policy_versions(
+                PolicyCompareRequest.model_validate(arguments)
+            )
+            result = comparison.model_dump()
+        elif tool == "delete_policy_upload":
+            upload_id = str(arguments["upload_id"])
+            result = delete_policy_upload(upload_id).model_dump()
+        else:
+            raise ValueError(f"Unsupported agent tool: {tool}")
+        return _agent_actions.complete(action["id"], result)
+    except Exception as error:
+        _agent_actions.fail(action["id"], str(error))
+        raise
 
 
 def _infer_policy_type(filename: str) -> str:
@@ -516,11 +1040,13 @@ def _employee_search_result(document, score: float) -> SearchResult:
 
 
 def _ask_response(
-    collection: Literal["policies", "employees"], result: dict
+    collection: Literal["policies", "employees"], session_id: str, result: dict
 ) -> AskResponse:
     return AskResponse(
         collection=collection,
+        session_id=session_id,
         answer=result["answer"],
+        chart=result.get("chart"),
         citations=[
             Citation(
                 citation_id=item["citation_id"],
@@ -531,3 +1057,7 @@ def _ask_response(
             for item in result["citations"]
         ],
     )
+
+
+def _resolve_session_id(session_id: str | None) -> str:
+    return session_id or uuid4().hex

@@ -1,3 +1,4 @@
+import os
 import re
 from pathlib import Path
 
@@ -75,6 +76,7 @@ class PolicyPDFImporter:
         # Layout extraction prevents PDFs that position each word individually
         # from becoming one word per line in the retrieved evidence.
         pages = PyPDFLoader(str(pdf_path), extraction_mode="layout").load()
+        self._ocr_empty_pages(pdf_path, pages)
         section_documents = self._separate_sections(
             pages, pdf_path, source_name or pdf_path.name
         )
@@ -84,6 +86,38 @@ class PolicyPDFImporter:
             chunk.metadata["chunk_number"] = chunk_number
 
         return chunks
+
+    @staticmethod
+    def _ocr_empty_pages(pdf_path: Path, pages: list[Document]) -> None:
+        """OCR image-only pages while leaving normal PDF extraction untouched."""
+        empty_indexes = [
+            index for index, page in enumerate(pages) if not page.page_content.strip()
+        ]
+        if not empty_indexes:
+            return
+        try:
+            import pymupdf
+            import pytesseract
+            from PIL import Image
+        except ImportError as error:
+            raise RuntimeError(
+                "This PDF contains scanned pages. Install PyMuPDF, pytesseract, "
+                "Pillow, and the Tesseract executable to ingest it."
+            ) from error
+
+        scale = 2.0
+        with pymupdf.open(pdf_path) as document:
+            for index in empty_indexes:
+                pixmap = document[index].get_pixmap(
+                    matrix=pymupdf.Matrix(scale, scale), alpha=False
+                )
+                image = Image.frombytes(
+                    "RGB", (pixmap.width, pixmap.height), pixmap.samples
+                )
+                pages[index].page_content = pytesseract.image_to_string(
+                    image, lang=os.getenv("OCR_LANGUAGES", "eng")
+                ).strip()
+                pages[index].metadata["ocr_applied"] = True
 
     def _separate_sections(
         self, pages: list[Document], pdf_path: Path, source_name: str
