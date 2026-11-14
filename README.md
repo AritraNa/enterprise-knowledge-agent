@@ -250,6 +250,11 @@ Open the generated API documentation at `http://127.0.0.1:8000/docs`.
 The same server provides a minimal browser interface at
 `http://127.0.0.1:8000/ui/`.
 
+For a trusted single-user local demonstration, set `LOCAL_DEMO_MODE=true`.
+For any shared or network-accessible deployment, set it to `false` and send the
+configured `ADMIN_API_KEY` in the `X-Admin-Key` header for `/v1/*` requests.
+`/health` is a dependency-free liveness check; `/ready` verifies Neo4j.
+
 ### Policy endpoints
 
 - `POST /v1/policies/upload` accepts one PDF under `file`. Optional multipart

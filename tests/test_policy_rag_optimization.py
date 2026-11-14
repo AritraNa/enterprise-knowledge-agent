@@ -244,17 +244,28 @@ class PolicyRAGOptimizationTests(unittest.TestCase):
         self.assertIn("Hunter engine oil", question)
         self.assertIn("Current follow-up question: What about the filter?", question)
 
-    def test_flattened_oil_table_is_made_readable(self):
+    def test_flattened_table_is_not_rewritten_with_fixture_specific_facts(self):
         content = (
             "Km (x 1,000) 0.5 5 10 15 20 25 30 35 40 45 50\n"
             "1 Engline oil (level check / replace) RIRIRIRIRIR"
         )
 
-        normalized = PolicyRAGWorkflow._normalize_maintenance_table(content, True)
+        merged = PolicyRAGWorkflow._merge_maintenance_evidence(
+            [
+                {
+                    "citation_id": 1,
+                    "source_document": "manual.pdf",
+                    "section": "Maintenance",
+                    "page": 1,
+                    "content": content,
+                    "score": 0.9,
+                    "start_index": 0,
+                    "chunk_number": 1,
+                }
+            ]
+        )
 
-        self.assertIn("replace at 500; 10,000; 20,000", normalized)
-        self.assertIn("1.5, 12, 24", normalized)
-        self.assertIn("every 1,000 km", normalized)
+        self.assertEqual(merged[0]["content"], content)
 
     def test_missing_citation_is_recovered_from_numeric_evidence(self):
         evidence = [
@@ -285,67 +296,6 @@ class PolicyRAGOptimizationTests(unittest.TestCase):
         )
 
         self.assertTrue(answer.endswith("[2]"))
-
-    def test_required_oil_details_are_not_dropped(self):
-        evidence = [
-            {
-                "citation_id": 1,
-                "source_document": "manual.pdf",
-                "section": "Maintenance",
-                "page": 85,
-                "content": "The engine-oil filter follows the replacement intervals.",
-                "score": 0.9,
-                "start_index": 0,
-                "chunk_number": 1,
-            },
-            {
-                "citation_id": 2,
-                "source_document": "manual.pdf",
-                "section": "Lubricants",
-                "page": 24,
-                "content": (
-                    "RECOMMENDED OILS: Royal Enfield Fork Oil, 452 ± 2.5 cc. "
-                    "A wrong or mixed grade can shorten moving-part life."
-                ),
-                "score": 0.8,
-                "start_index": 0,
-                "chunk_number": 2,
-            },
-        ]
-
-        answer = PolicyRAGWorkflow._append_required_oil_details(
-            "Give me the oil change timeline", "Engine schedule [1].", evidence
-        )
-
-        self.assertIn("engine-oil filter", answer)
-        self.assertIn("452 ± 2.5 cc", answer)
-        self.assertIn("wrong or mixed", answer)
-
-    def test_filter_follow_up_resolves_from_session_retrieval_evidence(self):
-        evidence = [
-            {
-                "citation_id": 1,
-                "source_document": "manual.pdf",
-                "section": "Maintenance",
-                "page": 85,
-                "content": (
-                    "Engine oil: replace at 500; 10,000; 20,000; 30,000; "
-                    "40,000; and 50,000 km. The engine-oil filter follows "
-                    "the replacement intervals shown for the oil-change columns."
-                ),
-                "score": 0.9,
-                "start_index": 0,
-                "chunk_number": 1,
-            }
-        ]
-
-        answer = PolicyRAGWorkflow._resolve_grounded_follow_up(
-            "What about the filter?", "The evidence is unclear.", evidence
-        )
-
-        self.assertIn("engine-oil filter", answer)
-        self.assertIn("10,000", answer)
-        self.assertTrue(answer.endswith("[1]."))
 
     def test_context_is_diverse_deduplicated_and_bounded(self):
         store = FakeVectorStore(
@@ -383,7 +333,8 @@ class PolicyRAGOptimizationTests(unittest.TestCase):
 
         events = list(workflow.stream("What is the rule?", limit=1))
 
-        self.assertEqual([event["type"] for event in events], ["token", "token", "done"])
+        self.assertEqual([event["type"] for event in events], ["token", "done"])
+        self.assertEqual(events[0]["content"], events[-1]["answer"])
         self.assertEqual(events[-1]["answer"], "Grounded answer [1]")
         self.assertEqual(events[-1]["citations"][0]["page"], 8)
         self.assertIn("ttft_ms", events[-1]["metrics"])

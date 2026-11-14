@@ -52,15 +52,6 @@ class PolicyVectorStore:
 
         source_document = chunks[0].metadata["source_document"]
         document_id = f"policy_{source_hash}"
-        self._upsert_document(
-            document_id,
-            source_hash,
-            source_document,
-            policy_type,
-            owner_department,
-            effective_date,
-            version or source_hash[:12],
-        )
         vectors = self.embeddings.embed_documents(
             [chunk.page_content for chunk in chunks]
         )
@@ -75,7 +66,7 @@ class PolicyVectorStore:
             }
             for chunk, vector in zip(chunks, vectors, strict=True)
         ]
-        query = """
+        chunk_query = """
         UNWIND $rows AS row
         MATCH (document:PolicyDocument {id: row.document_id})
         MERGE (section:PolicySection {id: row.section_id})
@@ -90,8 +81,48 @@ class PolicyVectorStore:
             chunk.embedding = row.embedding
         MERGE (section)-[:HAS_CHUNK]->(chunk)
         """
+        document_query = """
+        MERGE (document:PolicyDocument {id: $document_id})
+        ON CREATE SET document.created_at = $now
+        SET document.source_hash = $source_hash,
+            document.source_document = $source_document,
+            document.policy_type = $policy_type,
+            document.owner_department = $owner_department,
+            document.effective_date = $effective_date,
+            document.version = $version,
+            document.status = 'active', document.updated_at = $now
+        """
+        supersede_query = """
+        MATCH (previous:PolicyDocument {
+            source_document: $source_document, status: 'active'
+        })
+        WHERE previous.id <> $document_id
+        SET previous.status = 'superseded', previous.superseded_at = $now
+        """
+        now = datetime.now(UTC).isoformat()
+
+        def write_source(transaction) -> None:
+            transaction.run(
+                document_query,
+                document_id=document_id,
+                source_hash=source_hash,
+                source_document=source_document,
+                policy_type=policy_type,
+                owner_department=owner_department,
+                effective_date=effective_date,
+                version=version or source_hash[:12],
+                now=now,
+            ).consume()
+            transaction.run(chunk_query, rows=rows).consume()
+            transaction.run(
+                supersede_query,
+                source_document=source_document,
+                document_id=document_id,
+                now=now,
+            ).consume()
+
         with self.driver.session() as session:
-            session.run(query, rows=rows).consume()
+            session.execute_write(write_source)
 
     def delete_source(self, source_path: str) -> int:
         """Remove one uploaded policy and every graph node derived from it."""
@@ -259,47 +290,6 @@ class PolicyVectorStore:
             session.run(
                 "CREATE FULLTEXT INDEX policy_chunk_fulltext IF NOT EXISTS "
                 "FOR (chunk:PolicyChunk) ON EACH [chunk.content, chunk.section, chunk.source_document]"
-            ).consume()
-
-    def _upsert_document(
-        self,
-        document_id: str,
-        source_hash: str,
-        source_document: str,
-        policy_type: str,
-        owner_department: str | None,
-        effective_date: str | None,
-        version: str,
-    ) -> None:
-        query = """
-        MERGE (document:PolicyDocument {id: $document_id})
-        ON CREATE SET document.created_at = $now
-        SET document.source_hash = $source_hash, document.source_document = $source_document,
-            document.policy_type = $policy_type, document.owner_department = $owner_department,
-            document.effective_date = $effective_date, document.version = $version,
-            document.status = 'active', document.updated_at = $now
-        """
-        with self.driver.session() as session:
-            session.run(
-                query,
-                document_id=document_id,
-                source_hash=source_hash,
-                source_document=source_document,
-                policy_type=policy_type,
-                owner_department=owner_department,
-                effective_date=effective_date,
-                version=version,
-                now=datetime.now(UTC).isoformat(),
-            ).consume()
-            session.run(
-                """
-                MATCH (previous:PolicyDocument {source_document: $source_document, status: 'active'})
-                WHERE previous.id <> $document_id
-                SET previous.status = 'superseded', previous.superseded_at = $now
-                """,
-                source_document=source_document,
-                document_id=document_id,
-                now=datetime.now(UTC).isoformat(),
             ).consume()
 
     @staticmethod

@@ -1,5 +1,7 @@
 import unittest
 
+from langchain_core.documents import Document
+
 from app.retrieval.policy_vector_store import PolicyVectorStore
 
 
@@ -40,6 +42,21 @@ class _Driver:
         return self._session
 
 
+class _UnavailableDocumentEmbeddings:
+    def embed_documents(self, texts):
+        raise ConnectionError("embedding service unavailable")
+
+
+class _SessionMustNotOpen:
+    def __enter__(self):
+        raise AssertionError("Graph mutation must not start before embeddings succeed")
+
+
+class _DriverMustNotOpen:
+    def session(self):
+        return _SessionMustNotOpen()
+
+
 class PolicyVectorStoreFallbackTests(unittest.TestCase):
     def test_keyword_retrieval_survives_embedding_connection_failure(self):
         row = {
@@ -71,6 +88,26 @@ class PolicyVectorStoreFallbackTests(unittest.TestCase):
         self.assertEqual(results[0][1], 1.0)
         self.assertEqual(len(session.queries), 1)
         self.assertIn("fulltext.queryNodes", session.queries[0])
+
+    def test_failed_embedding_does_not_create_or_supersede_document(self):
+        store = PolicyVectorStore.__new__(PolicyVectorStore)
+        store.driver = _DriverMustNotOpen()
+        store._embeddings = _UnavailableDocumentEmbeddings()
+        document = Document(
+            page_content="Policy text",
+            metadata={
+                "source_document": "policy.txt",
+                "source_id": "policy.txt",
+                "source_path": "/tmp/policy.txt",
+                "page": 1,
+                "section": "Policy",
+                "start_index": 0,
+                "chunk_number": 1,
+            },
+        )
+
+        with self.assertRaises(ConnectionError):
+            store.replace_source([document], source_hash="abc123")
 
 
 if __name__ == "__main__":

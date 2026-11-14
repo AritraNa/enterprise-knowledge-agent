@@ -8,6 +8,7 @@ wheels/
 
 # Virtual environments
 .venv
+.venv/
 
 .env
 
@@ -19,8 +20,6 @@ data/models/
 data/fine_tuning/compiled/
 
 
-.env
-.venv/
 *.py[cod]
 .DS_Store
 .pytest_cache/

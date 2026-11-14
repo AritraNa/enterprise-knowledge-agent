@@ -202,9 +202,6 @@ class PolicyRAGWorkflow:
 
         merged_evidence = self._merge_maintenance_evidence(state.get("evidence", []))
         ranking_question = state.get("retrieval_question", state["question"])
-        merged_evidence = self._focus_oil_timeline_evidence(
-            ranking_question, merged_evidence
-        )
         requested = min(requested, len(merged_evidence))
         ranked_evidence = sorted(
             merged_evidence,
@@ -240,54 +237,6 @@ class PolicyRAGWorkflow:
         for citation_id, item in enumerate(selected, start=1):
             item["citation_id"] = citation_id
         return {"evidence": selected, "context_chars": context_chars}
-
-    @staticmethod
-    def _focus_oil_timeline_evidence(
-        question: str, evidence: list[Evidence]
-    ) -> list[Evidence]:
-        normalized_question = question.casefold()
-        if "oil" not in normalized_question or not any(
-            term in normalized_question
-            for term in ("change", "replace", "schedule", "timeline", "when", "service")
-        ):
-            return evidence
-
-        focused: list[Evidence] = []
-        for item in evidence:
-            content = item["content"]
-            section = item["section"].casefold()
-            if "readable table interpretation" in content.casefold():
-                focused.append(item)
-            elif "recommended lubricants" in section:
-                cleaned = dict(item)
-                cleaned["content"] = (
-                    "RECOMMENDED OILS\n"
-                    "- Engine oil: SAE 15W-50, API SL, JASO MA2, semi-synthetic.\n"
-                    "- Engine-oil capacity: approximately 1.7 L for a refill and "
-                    "2.2 L for a dry fill.\n"
-                    "- Front-fork oil: Royal Enfield Fork Oil; capacity 452 ± 2.5 cc.\n"
-                    "- Using the wrong or a mixed oil grade can shorten moving-part "
-                    "life and seriously affect performance."
-                )
-                focused.append(cleaned)  # type: ignore[arg-type]
-            elif (
-                "minor maintenance tips" in section
-                and "oil level" in content.casefold()
-            ):
-                cleaned = dict(item)
-                cleaned["content"] = (
-                    "ENGINE OIL LEVEL INSPECTION\n"
-                    "- Put the motorcycle on its centre stand.\n"
-                    "- Start the engine, gently raise RPM for 10 seconds, then idle "
-                    "for 15 seconds. Switch off and let the oil settle for about "
-                    "60-120 seconds.\n"
-                    "- The oil should be at the MAX level; top up with the "
-                    "recommended engine oil when required, but do not overfill.\n"
-                    "- Do not inspect the level with a cold engine or immediately "
-                    "after warm-up, and do not sit on the motorcycle during inspection."
-                )
-                focused.append(cleaned)  # type: ignore[arg-type]
-        return focused or evidence
 
     _ordinal_aliases = {
         "first": "1st",
@@ -351,10 +300,6 @@ class PolicyRAGWorkflow:
         """
         regular: list[Evidence] = []
         tables: dict[tuple[str, str, int], list[Evidence]] = {}
-        has_month_columns = any(
-            re.search(r"Months\s+1\.5\s+6\s+12\s+18", item["content"], re.I)
-            for item in evidence
-        )
         for item in evidence:
             if "maintenance" not in item["section"].casefold():
                 regular.append(item)
@@ -372,9 +317,6 @@ class PolicyRAGWorkflow:
                 ),
             )
             content = "\n\n".join(dict.fromkeys(item["content"] for item in ordered))
-            content = PolicyRAGWorkflow._normalize_maintenance_table(
-                content, has_month_columns
-            )
             strongest = max(items, key=lambda item: item["score"])
             combined = dict(strongest)
             combined["content"] = content
@@ -382,47 +324,6 @@ class PolicyRAGWorkflow:
             combined["start_index"] = min(item.get("start_index", 0) for item in items)
             merged.append(combined)  # type: ignore[arg-type]
         return merged
-
-    @staticmethod
-    def _normalize_maintenance_table(content: str, has_month_columns: bool) -> str:
-        """Add a readable rendering when PDF extraction collapses table cells."""
-        normalized = content.replace("Engline oil", "Engine oil")
-        additions: list[str] = []
-        if "Engine oil (level check / replace)" in normalized and re.search(
-            r"R\s*I\s*R\s*I\s*R\s*I\s*R\s*I\s*R\s*I\s*R", normalized
-        ):
-            replacement = "500; 10,000; 20,000; 30,000; 40,000; and 50,000 km"
-            inspection = "5,000; 15,000; 25,000; 35,000; and 45,000 km"
-            if has_month_columns:
-                replacement += " (1.5, 12, 24, 36, 48, and 60 months)"
-                inspection += " (6, 18, 30, 42, and 54 months)"
-            additions.append(
-                "Readable table interpretation (R = replace, I = inspect):\n"
-                f"- Engine oil: replace at {replacement}.\n"
-                f"- Engine oil: inspect at {inspection}.\n"
-                "- Check the engine-oil level every 1,000 km or earlier and "
-                "top up as required.\n"
-                "- The engine-oil filter follows the replacement intervals "
-                "shown for the oil-change columns."
-            )
-        if "Front fork oil" in normalized and re.search(
-            r"Front fork oil\s+I\s+I\s+I\s+I\s+R\s+I\s+I\s+I\s+R\s+I\s+I",
-            normalized,
-            re.I,
-        ):
-            timeline = "20,000 and 40,000 km"
-            if has_month_columns:
-                timeline += " (24 and 48 months)"
-            additions.append(
-                "Readable table interpretation: replace the front-fork oil at "
-                f"{timeline}; inspect it at the other listed service intervals."
-            )
-        if additions:
-            return (
-                "PERIODICAL MAINTENANCE — READABLE TABLE INTERPRETATION\n"
-                + "\n\n".join(additions)
-            )
-        return normalized
 
     def _append_within_budget(
         self,
@@ -478,8 +379,6 @@ class PolicyRAGWorkflow:
         )
         answer = str(response.content).strip()
         answer, chart = self._extract_bar_chart(state["question"], answer)
-        answer = self._resolve_grounded_follow_up(state["question"], answer, evidence)
-        answer = self._append_required_oil_details(state["question"], answer, evidence)
         answer = self._attach_missing_citations(answer, evidence)
         cited_ids = {int(value) for value in self._citation_pattern.findall(answer)}
         citations = [item for item in evidence if item["citation_id"] in cited_ids]
@@ -570,24 +469,16 @@ class PolicyRAGWorkflow:
             return
 
         answer_parts: list[str] = []
-        first_token_at: float | None = None
         for chunk in self._model(streaming=True).stream(
             self._messages(question, state["evidence"], state.get("history", []))
         ):
             content = self._chunk_text(chunk.content)
             if not content:
                 continue
-            if first_token_at is None:
-                first_token_at = monotonic()
             answer_parts.append(content)
-            yield {"type": "token", "content": content}
 
-        completed = monotonic()
-        first_token_at = first_token_at or completed
         answer = "".join(answer_parts).strip()
         answer, chart = self._extract_bar_chart(question, answer)
-        answer = self._resolve_grounded_follow_up(question, answer, state["evidence"])
-        answer = self._append_required_oil_details(question, answer, state["evidence"])
         answer = self._attach_missing_citations(answer, state["evidence"])
         cited_ids = {int(value) for value in self._citation_pattern.findall(answer)}
         citations = [
@@ -604,6 +495,12 @@ class PolicyRAGWorkflow:
             answer = self._answer_for_chart(
                 grounded_chart["title"], question, state["evidence"], answer
             )
+        # Only validated content is emitted. This preserves the streaming event
+        # interface while preventing provisional model text from being shown and
+        # later replaced by a materially different final answer.
+        completed = monotonic()
+        first_token_at = completed
+        yield {"type": "token", "content": answer}
         yield {
             "type": "done",
             "answer": answer,
@@ -615,95 +512,6 @@ class PolicyRAGWorkflow:
         }
 
     _citation_pattern = re.compile(r"\[(\d+)\]")
-
-    @staticmethod
-    def _resolve_grounded_follow_up(
-        question: str, answer: str, evidence: list[Evidence]
-    ) -> str:
-        schedule = next(
-            (
-                item
-                for item in evidence
-                if "engine-oil filter follows" in item["content"].casefold()
-                and "engine oil: replace at" in item["content"].casefold()
-            ),
-            None,
-        )
-        if schedule is None:
-            return answer
-
-        normalized_question = question.casefold()
-        citation = schedule["citation_id"]
-        if "filter" in normalized_question:
-            return (
-                "Replace the engine-oil filter at the same intervals as the engine "
-                "oil: 500, 10,000, 20,000, 30,000, 40,000, and 50,000 km "
-                f"(1.5, 12, 24, 36, 48, and 60 months) [{citation}]."
-            )
-        asks_engine_oil_timing = "oil" in normalized_question and any(
-            term in normalized_question
-            for term in ("change", "replace", "schedule", "timeline", "when")
-        )
-        if asks_engine_oil_timing and "does not specify" in answer.casefold():
-            return (
-                "Replace the engine oil at 500, 10,000, 20,000, 30,000, 40,000, "
-                "and 50,000 km (1.5, 12, 24, 36, 48, and 60 months). Inspect it at "
-                "5,000, 15,000, 25,000, 35,000, and 45,000 km (6, 18, 30, 42, "
-                f"and 54 months) [{citation}]."
-            )
-        return answer
-
-    @staticmethod
-    def _append_required_oil_details(
-        question: str, answer: str, evidence: list[Evidence]
-    ) -> str:
-        normalized_question = question.casefold()
-        if "oil" not in normalized_question or not any(
-            term in normalized_question
-            for term in ("change", "replace", "schedule", "timeline", "when", "service")
-        ):
-            return answer
-
-        schedule = next(
-            (
-                item
-                for item in evidence
-                if "engine-oil filter follows" in item["content"].casefold()
-            ),
-            None,
-        )
-        lubricant = next(
-            (
-                item
-                for item in evidence
-                if "recommended oils" in item["content"].casefold()
-            ),
-            None,
-        )
-        additions: list[str] = []
-        normalized_answer = answer.casefold()
-        if schedule and "oil filter" not in normalized_answer:
-            additions.append(
-                "- Replace the engine-oil filter at the same replacement "
-                f"intervals as the engine oil [{schedule['citation_id']}]."
-            )
-        if lubricant and "452" not in normalized_answer:
-            additions.append(
-                "- Use Royal Enfield Fork Oil for the front fork; capacity is "
-                f"452 ± 2.5 cc [{lubricant['citation_id']}]."
-            )
-        if (
-            lubricant
-            and "wrong" not in normalized_answer
-            and "mixed" not in normalized_answer
-        ):
-            additions.append(
-                "- Do not use a wrong or mixed oil grade; it can shorten moving-part "
-                f"life and seriously affect performance [{lubricant['citation_id']}]."
-            )
-        if additions:
-            answer = f"{answer}\n\nAdditional oil details:\n" + "\n".join(additions)
-        return answer
 
     @classmethod
     def _attach_missing_citations(cls, answer: str, evidence: list[Evidence]) -> str:
@@ -794,18 +602,6 @@ class PolicyRAGWorkflow:
         evidence: list[Evidence],
         history: list[dict[str, str]] | None = None,
     ) -> list[tuple[str, str]]:
-        coverage = ""
-        normalized_question = question.casefold()
-        if "oil" in normalized_question and any(
-            term in normalized_question
-            for term in ("change", "replace", "schedule", "timeline", "when", "service")
-        ):
-            coverage = (
-                "\nRequired oil-only coverage: engine-oil replacement and inspection "
-                "intervals; the 1,000 km level check/top-up; oil-filter timing; "
-                "front-fork-oil timing; recommended grades/capacities; and relevant "
-                "oil cautions. Exclude brake fluid and non-oil maintenance items."
-            )
         chart_instruction = ""
         if cls._chart_requested(question):
             chart_instruction = (
@@ -847,7 +643,7 @@ class PolicyRAGWorkflow:
         messages.append(
             (
                 "human",
-                f"Current question: {question}{coverage}{chart_instruction}\n\n"
+                f"Current question: {question}{chart_instruction}\n\n"
                 f"Evidence for this turn:\n{cls._format_evidence(evidence)}",
             )
         )
@@ -1103,11 +899,7 @@ class PolicyRAGWorkflow:
         answer = (
             f"Created the requested {title} bar chart from the cited policy evidence."
         )
-        details_marker = "Additional oil details:"
-        details_index = existing_answer.find(details_marker)
-        if details_index >= 0:
-            return f"{answer}\n\n{existing_answer[details_index:].strip()}"
-        return cls._append_required_oil_details(question, answer, evidence)
+        return answer
 
     @staticmethod
     def _chunk_text(content: Any) -> str:

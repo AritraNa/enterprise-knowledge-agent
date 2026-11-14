@@ -1,5 +1,6 @@
 import hashlib
 import ipaddress
+import os
 import socket
 from pathlib import Path
 from urllib.parse import urlparse
@@ -46,6 +47,23 @@ def _validate_public_url(url: str) -> None:
         raise ValueError("Only public http:// and https:// URLs are supported.")
     if parsed.username or parsed.password:
         raise ValueError("Website URLs may not include credentials.")
+    allowed_hosts = {
+        host.strip().casefold()
+        for host in os.getenv("WEBSITE_ALLOWED_HOSTS", "").split(",")
+        if host.strip()
+    }
+    local_demo = os.getenv("LOCAL_DEMO_MODE", "false").strip().casefold() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if not local_demo and not allowed_hosts:
+        raise ValueError(
+            "Set WEBSITE_ALLOWED_HOSTS before enabling website ingestion outside local demo mode."
+        )
+    if allowed_hosts and parsed.hostname.casefold() not in allowed_hosts:
+        raise ValueError("The website hostname is not in WEBSITE_ALLOWED_HOSTS.")
     try:
         addresses = socket.getaddrinfo(parsed.hostname, parsed.port or 443)
     except socket.gaierror as error:

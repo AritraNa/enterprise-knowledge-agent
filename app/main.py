@@ -36,7 +36,11 @@ def ingest(source_file: str) -> None:
 
 def search(query: str, limit: int) -> None:
     """Print employee matches from Neo4j's vector index."""
-    results = EmployeeVectorStore().search_with_scores(query, limit)
+    store = EmployeeVectorStore()
+    try:
+        results = store.search_with_scores(query, limit)
+    finally:
+        store.driver.close()
 
     if not results:
         print("No matching employee documents found. Run ingest first.")
@@ -63,17 +67,25 @@ def ingest_policy(source_file: str) -> None:
     """Extract, section, chunk, and index a policy PDF."""
     chunks = PolicyPDFImporter().load(source_file)
     source_hash = sha256(Path(source_file).read_bytes()).hexdigest()
-    PolicyVectorStore().replace_source(
-        chunks,
-        source_hash=source_hash,
-        policy_type="General",
-    )
+    store = PolicyVectorStore()
+    try:
+        store.replace_source(
+            chunks,
+            source_hash=source_hash,
+            policy_type="General",
+        )
+    finally:
+        store.driver.close()
     print(f"Indexed {len(chunks)} chunks from {source_file}.")
 
 
 def search_policy(query: str, limit: int) -> None:
     """Print source-backed policy evidence from Neo4j's vector index."""
-    results = PolicyVectorStore().search_with_scores(query, limit)
+    store = PolicyVectorStore()
+    try:
+        results = store.search_with_scores(query, limit)
+    finally:
+        store.driver.close()
 
     if not results:
         print("No policy index or matching evidence found. Run ingest-policy first.")
@@ -91,7 +103,13 @@ def search_policy(query: str, limit: int) -> None:
 
 def ask_policy(question: str, limit: int) -> None:
     """Run the LangGraph grounded-answer workflow for a policy question."""
-    result = PolicyRAGWorkflow().ask(question, limit)
+    store = PolicyVectorStore()
+    try:
+        result = PolicyRAGWorkflow(vector_store=store).ask(question, limit)
+    finally:
+        store.driver.close()
+
+    print(result["answer"])
 
     citations = result["citations"]
     if citations:

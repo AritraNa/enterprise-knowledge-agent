@@ -10,6 +10,7 @@ from app.workflows.chat_model import build_chat_model
 
 
 class ComplianceEvidence(TypedDict):
+    packet_number: int
     citation_id: int
     source_document: str
     section: str
@@ -41,7 +42,8 @@ class ComplianceReviewWorkflow:
                 "citations": [],
             }
 
-        evidence = self._retrieve_policy_evidence(candidate_chunks)
+        sampled_chunks = self._sample_chunks(candidate_chunks)
+        evidence = self._retrieve_policy_evidence(sampled_chunks)
         if not evidence:
             return {
                 "assessment": (
@@ -72,7 +74,7 @@ support a conclusion, explicitly say that it needs human review.""",
                     f"Uploaded document: {document_name}\n"
                     f"Review focus: {instructions or 'General policy compliance'}\n\n"
                     "Comparison packets:\n"
-                    f"{self._format_comparison_packets(candidate_chunks, evidence)}",
+                    f"{self._format_comparison_packets(sampled_chunks, evidence)}",
                 ),
             ]
         )
@@ -91,8 +93,11 @@ support a conclusion, explicitly say that it needs human review.""",
         # Each uploaded section is used as a retrieval query, so a document with
         # several topics is compared against the right policy areas instead of
         # being represented by one broad query.
-        selected: dict[tuple[str, str, int, str], tuple[Document, float]] = {}
-        for chunk in list(candidate_chunks)[:20]:
+        selected: list[ComplianceEvidence] = []
+        for packet_number, chunk in enumerate(candidate_chunks, start=1):
+            packet_results: dict[
+                tuple[str, str, int, str], tuple[Document, float]
+            ] = {}
             for policy, score in self.vector_store.search_with_scores(
                 chunk.page_content, limit=3, filters={"status": "active"}
             ):
@@ -102,22 +107,36 @@ support a conclusion, explicitly say that it needs human review.""",
                     policy.metadata["page"],
                     policy.page_content,
                 )
-                existing = selected.get(key)
+                existing = packet_results.get(key)
                 if existing is None or score > existing[1]:
-                    selected[key] = (policy, score)
+                    packet_results[key] = (policy, score)
+            for document, score in sorted(
+                packet_results.values(), key=lambda item: item[1], reverse=True
+            )[:2]:
+                selected.append(
+                    {
+                        "packet_number": packet_number,
+                        "citation_id": len(selected) + 1,
+                        "source_document": document.metadata["source_document"],
+                        "section": document.metadata["section"],
+                        "page": document.metadata["page"],
+                        "content": document.page_content,
+                        "score": float(score),
+                    }
+                )
+        return selected
 
-        ranked = sorted(selected.values(), key=lambda item: item[1], reverse=True)[:12]
-        return [
-            {
-                "citation_id": citation_id,
-                "source_document": document.metadata["source_document"],
-                "section": document.metadata["section"],
-                "page": document.metadata["page"],
-                "content": document.page_content,
-                "score": float(score),
-            }
-            for citation_id, (document, score) in enumerate(ranked, start=1)
+    @staticmethod
+    def _sample_chunks(chunks: list[Document], limit: int = 6) -> list[Document]:
+        """Sample across the candidate while preserving evidence associations."""
+        sample_count = min(limit, len(chunks))
+        if not sample_count:
+            return []
+        indexes = [
+            round(index * (len(chunks) - 1) / max(sample_count - 1, 1))
+            for index in range(sample_count)
         ]
+        return [chunks[index] for index in indexes]
 
     def _model(self) -> ChatOpenAI:
         if self.chat_model is None:
@@ -129,15 +148,11 @@ support a conclusion, explicitly say that it needs human review.""",
         chunks: list[Document], evidence: list[ComplianceEvidence]
     ) -> str:
         """Keep uploaded excerpts adjacent to policy evidence within a safe context budget."""
-        sample_count = min(6, len(chunks))
-        sample_indexes = [
-            round(index * (len(chunks) - 1) / max(sample_count - 1, 1))
-            for index in range(sample_count)
-        ]
         parts: list[str] = []
-        for packet_number, chunk_index in enumerate(sample_indexes, start=1):
-            chunk = chunks[chunk_index]
-            policies = evidence[(packet_number - 1) * 2 : packet_number * 2]
+        for packet_number, chunk in enumerate(chunks, start=1):
+            policies = [
+                item for item in evidence if item["packet_number"] == packet_number
+            ]
             if not policies:
                 continue
             policy_text = "\n\n".join(
