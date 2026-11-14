@@ -4,8 +4,9 @@ import os
 import secrets
 from hashlib import sha256
 from pathlib import Path
+from threading import RLock
 from time import perf_counter
-from typing import Annotated, Literal
+from typing import Annotated, Callable, Generic, Literal, TypeVar
 from uuid import uuid4
 
 from dotenv import load_dotenv
@@ -21,7 +22,7 @@ from fastapi import (
 )
 from pydantic import BaseModel, Field
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.graph.neo4j_client import Neo4jStore
@@ -46,6 +47,7 @@ from app.workflows.policy_comparison import PolicyVersionComparator
 load_dotenv()
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 POLICY_UPLOAD_DIR = Path("data/uploads/policies")
 EMPLOYEE_UPLOAD_DIR = Path("data/uploads/employees")
@@ -61,22 +63,64 @@ app = FastAPI(
 
 app.mount("/ui", StaticFiles(directory="app/web/static", html=True), name="ui")
 
-# These shared stores reuse the Neo4j driver and Ollama embedding client.
-_policy_vector_store = PolicyVectorStore()
-_employee_vector_store = EmployeeVectorStore()
-_policy_workflow = PolicyRAGWorkflow(vector_store=_policy_vector_store)
-_employee_workflow = EmployeeRAGWorkflow(vector_store=_employee_vector_store)
-_compliance_workflow = ComplianceReviewWorkflow(vector_store=_policy_vector_store)
-_chat_sessions = ChatSessionStore()
-_metrics = MetricsStore()
-_agent_actions = AgentActionStore()
+class _LazyResource(Generic[T]):
+    """Create external resources on first use instead of during module import."""
+
+    def __init__(self, factory: Callable[[], T]) -> None:
+        self._factory = factory
+        self._value: T | None = None
+        self._lock = RLock()
+
+    def get(self) -> T:
+        if self._value is None:
+            with self._lock:
+                if self._value is None:
+                    self._value = self._factory()
+        return self._value
+
+    def close(self) -> None:
+        with self._lock:
+            if self._value is None:
+                return
+            close = getattr(self._value, "close", None)
+            if callable(close):
+                close()
+            else:
+                driver = getattr(self._value, "driver", None)
+                if driver is not None:
+                    driver.close()
+            self._value = None
+
+    def __getattr__(self, name: str):
+        return getattr(self.get(), name)
+
+
+# Shared resources are lazy so /health, OpenAPI, and the static UI can start
+# even when Neo4j or a model endpoint is temporarily unavailable.
+_policy_vector_store = _LazyResource(PolicyVectorStore)
+_employee_vector_store = _LazyResource(EmployeeVectorStore)
+_policy_workflow = _LazyResource(
+    lambda: PolicyRAGWorkflow(vector_store=_policy_vector_store.get())
+)
+_employee_workflow = _LazyResource(
+    lambda: EmployeeRAGWorkflow(vector_store=_employee_vector_store.get())
+)
+_compliance_workflow = _LazyResource(
+    lambda: ComplianceReviewWorkflow(vector_store=_policy_vector_store.get())
+)
+_chat_sessions = _LazyResource(ChatSessionStore)
+_metrics = _LazyResource(MetricsStore)
+_agent_actions = _LazyResource(AgentActionStore)
 _policy_comparator = PolicyVersionComparator()
 
 
 @app.on_event("shutdown")
 def close_vector_store_drivers() -> None:
-    _policy_vector_store.driver.close()
-    _employee_vector_store.driver.close()
+    _policy_vector_store.close()
+    _employee_vector_store.close()
+    _policy_workflow.close()
+    _employee_workflow.close()
+    _compliance_workflow.close()
     _chat_sessions.close()
     _metrics.close()
     _agent_actions.close()
@@ -88,6 +132,19 @@ async def record_request_metrics(request: Request, call_next):
     status_code = 500
     error_type = None
     try:
+        if request.url.path.startswith("/v1/") and not _demo_access_allowed(
+            request.headers.get("x-admin-key")
+        ):
+            status_code = status.HTTP_401_UNAUTHORIZED
+            return JSONResponse(
+                status_code=status_code,
+                content={
+                    "detail": (
+                        "A valid X-Admin-Key header is required. Set "
+                        "LOCAL_DEMO_MODE=true only for a trusted local demo."
+                    )
+                },
+            )
         response = await call_next(request)
         status_code = response.status_code
         return response
@@ -98,13 +155,16 @@ async def record_request_metrics(request: Request, call_next):
         if request.url.path.startswith("/v1/") and not request.url.path.startswith(
             "/v1/observability"
         ):
-            _metrics.record(
-                route=request.url.path,
-                method=request.method,
-                status_code=status_code,
-                duration_ms=(perf_counter() - started) * 1000,
-                error_type=error_type,
-            )
+            try:
+                _metrics.record(
+                    route=request.url.path,
+                    method=request.method,
+                    status_code=status_code,
+                    duration_ms=(perf_counter() - started) * 1000,
+                    error_type=error_type,
+                )
+            except Exception:
+                logger.exception("Unable to persist request metrics")
 
 
 class QueryRequest(BaseModel):
@@ -278,6 +338,21 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/ready")
+def readiness() -> dict[str, str]:
+    """Verify the required database without coupling it to module import."""
+    try:
+        _policy_vector_store.driver.verify_connectivity()
+        _employee_vector_store.driver.verify_connectivity()
+    except Exception as error:
+        logger.warning("Readiness check failed: %s", error)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The knowledge database is not ready.",
+        ) from error
+    return {"status": "ready"}
+
+
 @app.post(
     "/v1/policies/upload",
     response_model=IngestResponse,
@@ -309,9 +384,11 @@ async def upload_policy(
             version,
         )
     except Exception as error:
+        _remove_upload(stored_path)
+        logger.exception("Policy ingestion failed for %s", original_name)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Unable to ingest the knowledge document: {error}",
+            detail="Unable to ingest the knowledge document.",
         ) from error
 
     return IngestResponse(
@@ -330,6 +407,7 @@ async def upload_policy(
     status_code=status.HTTP_201_CREATED,
 )
 async def ingest_website(request: WebsiteIngestRequest) -> IngestResponse:
+    stored_path: Path | None = None
     try:
         stored_path, final_url = await run_in_threadpool(
             download_public_web_page,
@@ -347,9 +425,12 @@ async def ingest_website(request: WebsiteIngestRequest) -> IngestResponse:
             request.version,
         )
     except Exception as error:
+        if stored_path is not None:
+            _remove_upload(stored_path)
+        logger.exception("Website ingestion failed for %s", request.url)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Unable to ingest the website: {error}",
+            detail="Unable to ingest the website.",
         ) from error
     return IngestResponse(
         collection="policies",
@@ -375,9 +456,11 @@ async def upload_employees(
     try:
         records_indexed = await run_in_threadpool(_ingest_employees, stored_path)
     except Exception as error:
+        _remove_upload(stored_path)
+        logger.exception("Employee ingestion failed for %s", original_name)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Unable to ingest the employee spreadsheet: {error}",
+            detail="Unable to ingest the employee spreadsheet.",
         ) from error
 
     return IngestResponse(
@@ -415,9 +498,10 @@ def delete_policy_upload(upload_id: str) -> DeletePolicyResponse:
         records_removed = _policy_vector_store.delete_source(str(stored_path.resolve()))
         stored_path.unlink()
     except Exception as error:
+        logger.exception("Policy deletion failed for upload %s", upload_id)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Unable to delete the policy: {error}",
+            detail="Unable to delete the policy.",
         ) from error
 
     return DeletePolicyResponse(
@@ -472,9 +556,10 @@ def employee_analytics(
     try:
         result = _employee_vector_store.analytics(include_salary=include_salary)
     except Exception as error:
+        logger.exception("Employee analytics failed")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Employee analytics service is unavailable: {error}",
+            detail="Employee analytics service is unavailable.",
         ) from error
     return EmployeeAnalyticsResponse(
         **result,
@@ -499,9 +584,10 @@ def ask_policies(request: PolicyQueryRequest) -> AskResponse:
             history=history,
         )
     except Exception as error:
+        logger.exception("Policy answer generation failed")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Policy answer service is unavailable: {error}",
+            detail="Policy answer service is unavailable.",
         ) from error
     _chat_sessions.add_turn("policies", session_id, request.query, result["answer"])
     return _ask_response("policies", session_id, result)
@@ -552,7 +638,7 @@ def stream_policy_answer(request: PolicyQueryRequest) -> StreamingResponse:
             yield json.dumps(
                 {
                     "type": "error",
-                    "detail": f"Policy answer service is unavailable: {error}",
+                    "detail": "Policy answer service is unavailable.",
                 },
                 separators=(",", ":"),
             ) + "\n"
@@ -586,10 +672,13 @@ async def review_compliance_document(
             instructions or "",
         )
     except Exception as error:
+        logger.exception("Compliance review failed for %s", original_name)
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Unable to review the uploaded PDF: {error}",
+            detail="Unable to review the uploaded document.",
         ) from error
+    finally:
+        _remove_upload(stored_path)
 
     return ComplianceReviewResponse(
         document_name=original_name,
@@ -620,9 +709,10 @@ def ask_employees(
             request.query, request.limit, filters=filters, history=history
         )
     except Exception as error:
+        logger.exception("Employee answer generation failed")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Employee answer service is unavailable: {error}",
+            detail="Employee answer service is unavailable.",
         ) from error
     _chat_sessions.add_turn("employees", session_id, request.query, result["answer"])
     return _ask_response("employees", session_id, result)
@@ -766,9 +856,10 @@ def run_agent(request: AgentRunRequest) -> dict:
             message = str(synthesis.content)
         return {"message": message, "actions": actions}
     except Exception as error:
+        logger.exception("Agent planning failed")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Agent tool planning is unavailable: {error}",
+            detail="Agent tool planning is unavailable.",
         ) from error
 
 
@@ -832,12 +923,20 @@ async def _save_upload(
                     )
                 output.write(chunk)
     except Exception:
-        stored_path.unlink(missing_ok=True)
+        _remove_upload(stored_path)
         raise
     finally:
         await file.close()
 
     return stored_path, original_name
+
+
+def _remove_upload(path: Path) -> None:
+    """Best-effort cleanup that never masks the primary request outcome."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.exception("Unable to remove upload artifact %s", path)
 
 
 def _upload_id(stored_path: Path) -> str:
@@ -904,8 +1003,26 @@ def _ingest_policy(
 
 
 def _require_admin_if_configured(api_key: str | None) -> None:
+    if _local_demo_mode():
+        return
     if os.getenv("ADMIN_API_KEY"):
         _require_admin(api_key)
+
+
+def _local_demo_mode() -> bool:
+    return os.getenv("LOCAL_DEMO_MODE", "false").strip().casefold() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _demo_access_allowed(api_key: str | None) -> bool:
+    if _local_demo_mode():
+        return True
+    expected = os.getenv("ADMIN_API_KEY")
+    return bool(expected and api_key and secrets.compare_digest(api_key, expected))
 
 
 def _require_admin(api_key: str | None) -> None:
