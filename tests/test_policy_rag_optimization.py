@@ -340,6 +340,51 @@ class PolicyRAGOptimizationTests(unittest.TestCase):
         self.assertIn("ttft_ms", events[-1]["metrics"])
         self.assertEqual(events[-1]["metrics"]["evidence_count"], 1)
 
+    def test_stream_shows_cited_answer_before_generation_finishes(self):
+        class TwoPartModel:
+            second_part_requested = False
+
+            def stream(self, messages):
+                yield FakeChunk("First rule [1].")
+                self.second_part_requested = True
+                yield FakeChunk(" Second rule [1].")
+
+        model = TwoPartModel()
+        workflow = PolicyRAGWorkflow(
+            vector_store=FakeVectorStore([result("First and second rule", 8, "Rules", 0.9)]),
+            chat_model=model,
+            min_similarity_score=0.1,
+        )
+
+        events = workflow.stream("What are the rules?", limit=1)
+        first = next(events)
+
+        self.assertEqual(first, {"type": "token", "content": "First rule [1]."})
+        self.assertFalse(model.second_part_requested)
+        remaining = list(events)
+        self.assertEqual(
+            "".join(event["content"] for event in [first, *remaining] if event["type"] == "token"),
+            remaining[-1]["answer"],
+        )
+
+    def test_stream_holds_uncited_answer_until_final_validation(self):
+        class UncitedModel:
+            def stream(self, messages):
+                yield FakeChunk("Unsupported answer")
+                yield FakeChunk(" without a citation")
+
+        workflow = PolicyRAGWorkflow(
+            vector_store=FakeVectorStore([result("policy fact", 8, "Rules", 0.9)]),
+            chat_model=UncitedModel(),
+            min_similarity_score=0.1,
+        )
+
+        events = list(workflow.stream("What is the rule?", limit=1))
+
+        self.assertEqual([event["type"] for event in events], ["token", "done"])
+        self.assertEqual(events[0]["content"], events[-1]["answer"])
+        self.assertNotIn("Unsupported", events[-1]["answer"])
+
     def test_requested_ordinal_promotes_matching_schedule_passage(self):
         store = FakeVectorStore(
             [

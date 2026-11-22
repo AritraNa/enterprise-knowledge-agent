@@ -173,16 +173,16 @@ class PolicyVectorStore:
         ) SCORE AS score
         MATCH (document:PolicyDocument)-[:HAS_SECTION]->(:PolicySection)-[:HAS_CHUNK]->(chunk)
         WHERE ($policy_type IS NULL OR document.policy_type = $policy_type)
-          AND ($owner_department IS NULL OR document.owner_department = $owner_department)
-          AND ($effective_date IS NULL OR document.effective_date = $effective_date)
+          AND ($owner_department IS NULL OR document[$owner_department_key] = $owner_department)
+          AND ($effective_date IS NULL OR document[$effective_date_key] = $effective_date)
           AND ($status IS NULL OR document.status = $status)
         RETURN chunk.id AS id, chunk.content AS content,
                chunk.source_document AS source_document, chunk.source_id AS source_id,
                chunk.source_path AS source_path, chunk.page AS page,
                chunk.section AS section, chunk.start_index AS start_index,
                chunk.chunk_number AS chunk_number, document.policy_type AS policy_type,
-               document.owner_department AS owner_department,
-               document.effective_date AS effective_date, document.version AS version,
+               document[$owner_department_key] AS owner_department,
+               document[$effective_date_key] AS effective_date, document.version AS version,
                document.status AS status, score
         """
         keyword_cypher = """
@@ -190,16 +190,16 @@ class PolicyVectorStore:
         YIELD node AS chunk, score
         MATCH (document:PolicyDocument)-[:HAS_SECTION]->(:PolicySection)-[:HAS_CHUNK]->(chunk)
         WHERE ($policy_type IS NULL OR document.policy_type = $policy_type)
-          AND ($owner_department IS NULL OR document.owner_department = $owner_department)
-          AND ($effective_date IS NULL OR document.effective_date = $effective_date)
+          AND ($owner_department IS NULL OR document[$owner_department_key] = $owner_department)
+          AND ($effective_date IS NULL OR document[$effective_date_key] = $effective_date)
           AND ($status IS NULL OR document.status = $status)
         RETURN chunk.id AS id, chunk.content AS content,
                chunk.source_document AS source_document, chunk.source_id AS source_id,
                chunk.source_path AS source_path, chunk.page AS page,
                chunk.section AS section, chunk.start_index AS start_index,
                chunk.chunk_number AS chunk_number, document.policy_type AS policy_type,
-               document.owner_department AS owner_department,
-               document.effective_date AS effective_date, document.version AS version,
+               document[$owner_department_key] AS owner_department,
+               document[$effective_date_key] AS effective_date, document.version AS version,
                document.status AS status, score
         LIMIT $limit
         """
@@ -210,6 +210,8 @@ class PolicyVectorStore:
             "policy_type": filters.get("policy_type"),
             "owner_department": filters.get("owner_department"),
             "effective_date": filters.get("effective_date"),
+            "owner_department_key": "owner_department",
+            "effective_date_key": "effective_date",
             "status": filters.get("status"),
         }
         with self.driver.session() as session:

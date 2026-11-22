@@ -3,7 +3,6 @@ from typing import Any
 
 from langchain_openai import ChatOpenAI
 
-
 HUGGING_FACE_PROVIDERS = {
     "hf",
     "huggingface",
@@ -47,10 +46,7 @@ def build_chat_model(*, streaming: bool = False) -> ChatOpenAI:
         if not model and provider in HUGGING_FACE_VLLM_PROVIDERS:
             model = os.getenv("HF_MODEL_ID")
         model = model or os.getenv("DOCUMENT_INGESTION_MODEL")
-        api_key = (
-            os.getenv("CHAT_API_KEY")
-            or os.getenv("OLLAMA_API_KEY", "local")
-        )
+        api_key = os.getenv("CHAT_API_KEY") or os.getenv("OLLAMA_API_KEY", "local")
 
     if not base_url or not model:
         raise RuntimeError(

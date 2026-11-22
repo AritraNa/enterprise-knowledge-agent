@@ -469,6 +469,12 @@ class PolicyRAGWorkflow:
             return
 
         answer_parts: list[str] = []
+        visible_answer = ""
+        first_token_at: float | None = None
+        chart_requested = self._chart_requested(question)
+        valid_citation_ids = {
+            item["citation_id"] for item in state["evidence"]
+        }
         for chunk in self._model(streaming=True).stream(
             self._messages(question, state["evidence"], state.get("history", []))
         ):
@@ -476,6 +482,27 @@ class PolicyRAGWorkflow:
             if not content:
                 continue
             answer_parts.append(content)
+            if chart_requested:
+                continue
+            raw_answer = "".join(answer_parts).lstrip()
+            for match in re.finditer(r"(?:\[\d+\])+(?:[.!?])?(?=\s|$)", raw_answer):
+                candidate = raw_answer[: match.end()]
+                cited_ids = {
+                    int(value) for value in self._citation_pattern.findall(candidate)
+                }
+                if (
+                    not cited_ids <= valid_citation_ids
+                    or self._attach_missing_citations(candidate, state["evidence"])
+                    != candidate
+                ):
+                    continue
+                if not candidate.startswith(visible_answer):
+                    continue
+                if suffix := candidate[len(visible_answer) :]:
+                    if first_token_at is None:
+                        first_token_at = monotonic()
+                    yield {"type": "token", "content": suffix}
+                    visible_answer = candidate
 
         answer = "".join(answer_parts).strip()
         answer, chart = self._extract_bar_chart(question, answer)
@@ -495,12 +522,14 @@ class PolicyRAGWorkflow:
             answer = self._answer_for_chart(
                 grounded_chart["title"], question, state["evidence"], answer
             )
-        # Only validated content is emitted. This preserves the streaming event
-        # interface while preventing provisional model text from being shown and
-        # later replaced by a materially different final answer.
         completed = monotonic()
-        first_token_at = completed
-        yield {"type": "token", "content": answer}
+        if not visible_answer or answer.startswith(visible_answer):
+            if suffix := answer[len(visible_answer) :]:
+                if first_token_at is None:
+                    first_token_at = completed
+                yield {"type": "token", "content": suffix}
+        if first_token_at is None:
+            first_token_at = completed
         yield {
             "type": "done",
             "answer": answer,
@@ -634,7 +663,8 @@ class PolicyRAGWorkflow:
                 "replacement, inspection, specification, and caution details. Do "
                 "not convert a table marker into a frequency unless the evidence or "
                 "its readable table interpretation explicitly supports it. Cite "
-                "every factual statement as [1] or [1][2].",
+                "every factual statement as [1] or [1][2]. Use short sentences "
+                "and place each citation immediately after its statement.",
             ),
         ]
         for turn in (history or [])[-3:]:
