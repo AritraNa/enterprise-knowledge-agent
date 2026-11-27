@@ -355,6 +355,25 @@ function displaySource(citation) {
   return section ? `${documentName} · ${section}` : documentName;
 }
 
+function renderInlineCitations(container, text, citations = []) {
+  const sources = new Map(citations.map((citation) => [citation.citation_id, citation]));
+  const content = document.createDocumentFragment();
+  let lastIndex = 0;
+  for (const match of text.matchAll(/\[(\d+)\]/g)) {
+    const source = sources.get(Number(match[1]));
+    content.append(document.createTextNode(text.slice(lastIndex, match.index)));
+    const badge = document.createElement("sup");
+    badge.className = "inline-citation";
+    badge.textContent = match[1];
+    badge.setAttribute("aria-label", `Citation ${match[1]}`);
+    if (source) badge.title = displaySource(source);
+    content.append(badge);
+    lastIndex = match.index + match[0].length;
+  }
+  content.append(document.createTextNode(text.slice(lastIndex)));
+  container.replaceChildren(content);
+}
+
 function renderSourcePills(citations, headingText = "Sources") {
   const sourceSection = document.createElement("section");
   sourceSection.className = "source-citations";
@@ -367,7 +386,10 @@ function renderSourcePills(citations, headingText = "Sources") {
   labels.forEach((label, index) => {
     const pill = document.createElement("span");
     pill.className = "source-pill";
-    pill.textContent = label;
+    const number = document.createElement("span");
+    number.className = "source-pill-number";
+    number.textContent = citations[index].citation_id;
+    pill.append(number, document.createTextNode(label));
     pill.hidden = index >= 5;
     pills.append(pill);
   });
@@ -404,7 +426,7 @@ function renderAnswer(data) {
     : "";
   const answer = document.createElement("div");
   answer.className = "answer";
-  answer.textContent = primaryAnswer;
+  renderInlineCitations(answer, primaryAnswer, data.citations);
   wrapper.append(answer);
   if (hasBarChart) {
     const chart = document.createElement("section");
@@ -423,9 +445,10 @@ function renderAnswer(data) {
     const note = document.createElement("p");
     note.className = "answer-chart-note";
     const sourceIds = data.chart.citation_ids || [];
-    note.textContent = sourceIds.length
+    const noteText = sourceIds.length
       ? `Chart values are grounded in source${sourceIds.length === 1 ? "" : "s"} ${sourceIds.map((id) => `[${id}]`).join(" ")}.`
       : "Chart values are grounded in the cited evidence below.";
+    renderInlineCitations(note, noteText, data.citations);
     chart.append(heading, plot, note);
     wrapper.append(chart);
   }
@@ -433,7 +456,7 @@ function renderAnswer(data) {
     const details = document.createElement("section");
     details.className = "answer answer-details";
     details.setAttribute("aria-label", "Additional oil details");
-    details.textContent = additionalDetails;
+    renderInlineCitations(details, additionalDetails, data.citations);
     wrapper.append(details);
   }
   if (data.citations?.length) wrapper.append(renderSourcePills(data.citations));
@@ -454,6 +477,82 @@ function renderAnswer(data) {
   return wrapper;
 }
 
+function createAnswerAnimator(answer) {
+  let visibleGraphemes = [];
+  let revealedCount = 0;
+  let animationFrame = null;
+  let resolveTyping = null;
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const segmenter = typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+  const paint = (text) => renderInlineCitations(answer, text.replace(/\[\d*$/, ""));
+
+  const drawNextLetters = () => {
+    animationFrame = null;
+    const remaining = visibleGraphemes.length - revealedCount;
+    if (remaining > 0) {
+      revealedCount += reducedMotion.matches || document.hidden
+        ? remaining
+        : revealedCount < 30 ? 1 : Math.max(1, Math.ceil(remaining / 45));
+      paint(visibleGraphemes.slice(0, revealedCount).join(""));
+    }
+    if (revealedCount < visibleGraphemes.length) {
+      animationFrame = requestAnimationFrame(drawNextLetters);
+    } else if (resolveTyping) {
+      resolveTyping();
+      resolveTyping = null;
+    }
+  };
+
+  const revealText = (text) => {
+    const shownText = visibleGraphemes.slice(0, revealedCount).join("");
+    if (!text.startsWith(shownText)) {
+      revealedCount = 0;
+      answer.textContent = "";
+    }
+    visibleGraphemes = segmenter
+      ? Array.from(segmenter.segment(text), ({ segment }) => segment)
+      : Array.from(text);
+    if (revealedCount > visibleGraphemes.length) revealedCount = visibleGraphemes.length;
+    if (reducedMotion.matches || document.hidden) {
+      if (animationFrame !== null) cancelAnimationFrame(animationFrame);
+      animationFrame = null;
+      revealedCount = visibleGraphemes.length;
+      paint(text);
+      if (resolveTyping) {
+        resolveTyping();
+        resolveTyping = null;
+      }
+      return;
+    }
+    if (animationFrame === null) animationFrame = requestAnimationFrame(drawNextLetters);
+  };
+
+  const finish = async (text) => {
+    revealText(text);
+    if (revealedCount < visibleGraphemes.length) {
+      await new Promise((resolve) => {
+        const timeout = window.setTimeout(() => {
+          if (animationFrame !== null) cancelAnimationFrame(animationFrame);
+          animationFrame = null;
+          resolveTyping = null;
+          resolve();
+        }, 2500);
+        resolveTyping = () => {
+          window.clearTimeout(timeout);
+          resolve();
+        };
+      });
+    }
+    if (animationFrame !== null) cancelAnimationFrame(animationFrame);
+    animationFrame = null;
+    paint(text);
+  };
+
+  return { revealText, finish };
+}
+
 async function renderStreamingAnswer(response, activity) {
   if (!response.body) throw new Error("Streaming is unavailable in this browser.");
   const wrapper = document.createElement("div");
@@ -461,6 +560,7 @@ async function renderStreamingAnswer(response, activity) {
   answer.className = "answer";
   wrapper.append(answer);
   const message = appendChatMessage(wrapper, "assistant", "evidence");
+  const animator = createAnswerAnimator(answer);
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -471,16 +571,16 @@ async function renderStreamingAnswer(response, activity) {
     const marker = "BAR_CHART_JSON:";
     const markerIndex = streamedAnswer.indexOf(marker);
     if (markerIndex >= 0) {
-      answer.textContent = streamedAnswer.slice(0, markerIndex).trimEnd();
+      animator.revealText(streamedAnswer.slice(0, markerIndex).trimEnd());
       return;
     }
     let hiddenSuffixLength = 0;
     for (let length = 1; length < marker.length; length += 1) {
       if (streamedAnswer.endsWith(marker.slice(0, length))) hiddenSuffixLength = length;
     }
-    answer.textContent = hiddenSuffixLength
+    animator.revealText(hiddenSuffixLength
       ? streamedAnswer.slice(0, -hiddenSuffixLength)
-      : streamedAnswer;
+      : streamedAnswer);
   };
 
   while (true) {
@@ -513,6 +613,7 @@ async function renderStreamingAnswer(response, activity) {
     chatSessionId = finalEvent.session_id;
     sessionStorage.setItem(chatSessionStorageKey, chatSessionId);
   }
+  await animator.finish(finalEvent.answer);
   wrapper.replaceChildren(...renderAnswer(finalEvent).childNodes);
 }
 
@@ -520,7 +621,7 @@ function renderComplianceReview(data) {
   const wrapper = document.createElement("div");
   const assessment = document.createElement("div");
   assessment.className = "answer";
-  assessment.textContent = data.assessment;
+  renderInlineCitations(assessment, data.assessment, data.citations);
   wrapper.append(assessment);
   if (data.citations.length) wrapper.append(renderSourcePills(data.citations));
   return wrapper;
@@ -848,9 +949,20 @@ if (page === "operation") {
         if (response.status === 201) clearFileInput();
       } else if (operation === "search") {
         showResult(renderSearch(data), "evidence");
-      } else if (document.body.dataset.agent === "compliance") {
-        showResult(renderComplianceReview(data), "evidence");
-        clearFileInput();
+      } else if (operation === "ask") {
+        const rendered = document.body.dataset.agent === "compliance"
+          ? renderComplianceReview(data)
+          : renderAnswer(data);
+        const answer = rendered.querySelector(".answer");
+        const answerText = document.body.dataset.agent === "compliance"
+          ? data.assessment
+          : data.answer;
+        answer.textContent = "";
+        showResult(rendered, "evidence");
+        activity.remove();
+        await createAnswerAnimator(answer).finish(answerText);
+        renderInlineCitations(answer, answerText, data.citations);
+        if (document.body.dataset.agent === "compliance") clearFileInput();
       } else {
         showResult(renderAnswer(data), "evidence");
       }
