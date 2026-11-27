@@ -81,6 +81,21 @@ class ChatModelConfigurationTests(unittest.TestCase):
         self.assertIsNone(model.extra_body)
         self.assertTrue(model.streaming)
 
+    def test_request_can_override_timeout_and_output_limit(self):
+        environment = {
+            "CHAT_BASE_URL": "http://127.0.0.1:8080/v1",
+            "CHAT_MODEL": "default_model",
+            "RAG_MODEL_TIMEOUT_SECONDS": "120",
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            model = build_chat_model(
+                timeout_seconds=300, max_tokens=768, max_retries=0
+            )
+
+        self.assertEqual(model.request_timeout, 300)
+        self.assertEqual(model.max_tokens, 768)
+        self.assertEqual(model.max_retries, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

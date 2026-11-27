@@ -23,6 +23,7 @@ from fastapi import (
 from pydantic import BaseModel, Field
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse, StreamingResponse
+from openai import APIConnectionError, APITimeoutError
 from starlette.concurrency import run_in_threadpool
 
 from app.graph.neo4j_client import Neo4jStore
@@ -662,20 +663,42 @@ async def review_compliance_document(
         file, COMPLIANCE_UPLOAD_DIR, SUPPORTED_DOCUMENT_EXTENSIONS
     )
     try:
-        candidate_chunks = await run_in_threadpool(
-            KnowledgeDocumentImporter().load, stored_path, original_name
-        )
+        try:
+            candidate_chunks = await run_in_threadpool(
+                KnowledgeDocumentImporter().load, stored_path, original_name
+            )
+        except Exception as error:
+            logger.exception("Unable to extract compliance document %s", original_name)
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Unable to extract text from the uploaded document.",
+            ) from error
+
         result = await run_in_threadpool(
             _compliance_workflow.review,
             original_name,
             candidate_chunks,
             instructions or "",
         )
+    except APITimeoutError as error:
+        logger.warning("Compliance model timed out for %s", original_name)
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="The compliance model timed out. Please try again.",
+        ) from error
+    except APIConnectionError as error:
+        logger.warning("Compliance model is unavailable for %s", original_name)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The compliance model is unavailable. Please try again later.",
+        ) from error
+    except HTTPException:
+        raise
     except Exception as error:
         logger.exception("Compliance review failed for %s", original_name)
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Unable to review the uploaded document.",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to complete the compliance review.",
         ) from error
     finally:
         _remove_upload(stored_path)

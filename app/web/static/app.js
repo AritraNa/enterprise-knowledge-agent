@@ -891,10 +891,18 @@ if (page === "operation") {
         const file = form.querySelector("input[type=file]").files[0];
         if (!file) throw new Error("Choose a document to review.");
         const instructions = form.querySelector("textarea").value.trim();
-        appendChatMessage(
-          `${file.name}${instructions ? `\n${instructions}` : ""}`,
-          "user",
-        );
+        const request = document.createElement("div");
+        request.className = "compliance-request";
+        const fileBadge = document.createElement("span");
+        fileBadge.className = "compliance-file-badge";
+        fileBadge.textContent = file.name;
+        request.append(fileBadge);
+        if (instructions) {
+          const focus = document.createElement("p");
+          focus.textContent = instructions;
+          request.append(focus);
+        }
+        appendChatMessage(request, "user");
         setLoading(button, true, activity);
         const formData = new FormData();
         formData.append("file", file);

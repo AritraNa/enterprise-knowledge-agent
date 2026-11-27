@@ -13,7 +13,13 @@ HUGGING_FACE_VLLM_PROVIDERS = {"vllm", "hf-vllm", "huggingface-vllm"}
 DEFAULT_HF_INFERENCE_BASE_URL = "https://router.huggingface.co/v1"
 
 
-def build_chat_model(*, streaming: bool = False) -> ChatOpenAI:
+def build_chat_model(
+    *,
+    streaming: bool = False,
+    timeout_seconds: float | None = None,
+    max_tokens: int | None = None,
+    max_retries: int = 1,
+) -> ChatOpenAI:
     """Build the generation model independently from the embedding provider.
 
     The chat endpoint may be Ollama, MLX-LM, vLLM, Hugging Face Inference
@@ -68,7 +74,12 @@ def build_chat_model(*, streaming: bool = False) -> ChatOpenAI:
         api_key=api_key,
         temperature=0,
         streaming=streaming,
-        timeout=float(os.getenv("RAG_MODEL_TIMEOUT_SECONDS", "120")),
-        max_retries=1,
+        timeout=(
+            timeout_seconds
+            if timeout_seconds is not None
+            else float(os.getenv("RAG_MODEL_TIMEOUT_SECONDS", "120"))
+        ),
+        max_tokens=max_tokens,
+        max_retries=max_retries,
         extra_body=extra_body or None,
     )

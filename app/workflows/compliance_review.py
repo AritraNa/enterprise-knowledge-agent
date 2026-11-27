@@ -1,3 +1,4 @@
+import os
 import re
 from collections.abc import Iterable
 from typing import TypedDict
@@ -42,7 +43,7 @@ class ComplianceReviewWorkflow:
                 "citations": [],
             }
 
-        sampled_chunks = self._sample_chunks(candidate_chunks)
+        sampled_chunks = self._sample_chunks(candidate_chunks, focus=instructions)
         evidence = self._retrieve_policy_evidence(sampled_chunks)
         if not evidence:
             return {
@@ -61,6 +62,10 @@ class ComplianceReviewWorkflow:
 an excerpt from the uploaded document, followed by relevant indexed policy
 evidence. Assess whether the uploaded document conforms to that evidence.
 Never treat policy evidence as if it were content of the uploaded document.
+If the review focus asks a question, answer it directly from the uploaded
+excerpts first. Name the uploaded page and timestamp when relevant. The
+uploaded excerpts are a sample: never claim the whole document lacks a fact
+solely because it is absent from those excerpts.
 Produce a concise review with these headings:
 Overall assessment, Matches, Gaps or conflicts, and Recommended follow-up.
 For each finding, say what the uploaded document states (or does not state),
@@ -127,8 +132,10 @@ support a conclusion, explicitly say that it needs human review.""",
         return selected
 
     @staticmethod
-    def _sample_chunks(chunks: list[Document], limit: int = 6) -> list[Document]:
-        """Sample across the candidate while preserving evidence associations."""
+    def _sample_chunks(
+        chunks: list[Document], limit: int = 6, focus: str = ""
+    ) -> list[Document]:
+        """Keep broad coverage while including excerpts relevant to the focus."""
         sample_count = min(limit, len(chunks))
         if not sample_count:
             return []
@@ -136,11 +143,50 @@ support a conclusion, explicitly say that it needs human review.""",
             round(index * (len(chunks) - 1) / max(sample_count - 1, 1))
             for index in range(sample_count)
         ]
-        return [chunks[index] for index in indexes]
+        ignored_words = {
+            "about", "after", "any", "are", "does", "during", "from",
+            "have", "how", "into", "point", "that", "the", "there", "time",
+            "what", "when", "where", "whether", "which", "with",
+        }
+        terms = [
+            word[:6]
+            for word in re.findall(r"[a-z0-9]+", focus.casefold())
+            if len(word) >= 4 and word not in ignored_words
+        ]
+        if terms:
+            scores = [
+                sum(
+                    len(term)
+                    for term in terms
+                    if term in "".join(re.findall(r"[a-z0-9]+", chunk.page_content.casefold()))
+                )
+                for chunk in chunks
+            ]
+            protected: set[int] = set()
+            for focused_index in sorted(
+                range(len(chunks)), key=lambda index: scores[index], reverse=True
+            )[: min(2, sample_count)]:
+                if not scores[focused_index]:
+                    break
+                protected.add(focused_index)
+                if focused_index in indexes:
+                    continue
+                replacement = min(
+                    (index for index in indexes if index not in protected),
+                    key=lambda index: abs(index - focused_index),
+                )
+                indexes[indexes.index(replacement)] = focused_index
+        return [chunks[index] for index in sorted(indexes)]
 
     def _model(self) -> ChatOpenAI:
         if self.chat_model is None:
-            self.chat_model = build_chat_model()
+            self.chat_model = build_chat_model(
+                timeout_seconds=float(
+                    os.getenv("COMPLIANCE_MODEL_TIMEOUT_SECONDS", "300")
+                ),
+                max_tokens=int(os.getenv("COMPLIANCE_MODEL_MAX_TOKENS", "768")),
+                max_retries=0,
+            )
         return self.chat_model
 
     @staticmethod
@@ -157,13 +203,13 @@ support a conclusion, explicitly say that it needs human review.""",
                 continue
             policy_text = "\n\n".join(
                 f"Policy [{item['citation_id']}] — {item['source_document']} | "
-                f"{item['section']} | page {item['page']}\n{item['content'][:650]}"
+                f"{item['section']} | page {item['page']}\n{item['content'][:400]}"
                 for item in policies
             )
             parts.append(
                 f"   {packet_number}\n"
                 f"Uploaded document excerpt — page {chunk.metadata['page']} | "
-                f"{chunk.metadata['section']}\n{chunk.page_content[:700]}\n\n"
+                f"{chunk.metadata['section']}\n{chunk.page_content[:500]}\n\n"
                 f"Relevant policy evidence:\n{policy_text}"
             )
         return "\n\n---\n\n".join(parts)
