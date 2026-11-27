@@ -92,6 +92,14 @@ class PolicyVectorStore:
             document.version = $version,
             document.status = 'active', document.updated_at = $now
         """
+        clear_existing_chunks_query = """
+        MATCH (document:PolicyDocument {id: $document_id})
+        OPTIONAL MATCH (document)-[:HAS_SECTION]->(section:PolicySection)
+        OPTIONAL MATCH (section)-[:HAS_CHUNK]->(chunk:PolicyChunk)
+        WITH collect(DISTINCT chunk) AS chunks, collect(DISTINCT section) AS sections
+        FOREACH (chunk IN chunks | DETACH DELETE chunk)
+        FOREACH (section IN sections | DETACH DELETE section)
+        """
         supersede_query = """
         MATCH (previous:PolicyDocument {
             source_document: $source_document, status: 'active'
@@ -112,6 +120,9 @@ class PolicyVectorStore:
                 effective_date=effective_date,
                 version=version or source_hash[:12],
                 now=now,
+            ).consume()
+            transaction.run(
+                clear_existing_chunks_query, document_id=document_id
             ).consume()
             transaction.run(chunk_query, rows=rows).consume()
             transaction.run(

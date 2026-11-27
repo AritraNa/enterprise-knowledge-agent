@@ -29,6 +29,21 @@ class FakeModel:
         yield FakeChunk("answer [1]")
 
 
+class EvidenceEchoModel:
+    def invoke(self, messages):
+        if messages[-1][0] == "human" and "copied the source excerpts" in messages[-1][1]:
+            return FakeChunk("People may request access and correction by email [1].")
+        return FakeChunk(
+            "[1] Source: privacy.docx | Section: Customer Rights | Page: 1\n"
+            "People may request access. [1]"
+        )
+
+    def stream(self, messages):
+        yield FakeChunk("[1]")
+        yield FakeChunk(" Source: privacy.docx | Section: Customer Rights | Page: 1\n")
+        yield FakeChunk("People may request access. [1]")
+
+
 def result(content, page, section, score):
     return (
         Document(
@@ -322,6 +337,56 @@ class PolicyRAGOptimizationTests(unittest.TestCase):
         self.assertEqual([item["citation_id"] for item in state["evidence"]], [1, 2, 3])
         self.assertLessEqual(state["context_chars"], 100)
         self.assertGreater(store.requested_limit, 3)
+
+    def test_rights_question_keeps_related_chunks_and_omits_unknown_page(self):
+        store = FakeVectorStore(
+            [
+                result("Customer Rights\nRight to Access", 0, "Customer Rights", 0.9),
+                result("Customer Rights\nRight to Delete", 0, "Customer Rights", 0.8),
+                result("Customer Rights\nSubmit requests by email", 0, "Customer Rights", 0.7),
+            ]
+        )
+        workflow = PolicyRAGWorkflow(
+            vector_store=store,
+            chat_model=FakeModel(),
+            min_similarity_score=0.1,
+        )
+        state = {"question": "What rights can a person exercise?", "limit": 3, "filters": {}}
+        state.update(workflow._retrieve_evidence(state))
+        state.update(workflow._optimize_context(state))
+
+        self.assertEqual(len(state["evidence"]), 3)
+        self.assertNotIn("Page:", workflow._format_evidence(state["evidence"]))
+
+    def test_stream_retries_source_dump_without_showing_it_to_user(self):
+        workflow = PolicyRAGWorkflow(
+            vector_store=FakeVectorStore(
+                [result("Customer Rights: request access or correction by email.", 0, "Customer Rights", 0.9)]
+            ),
+            chat_model=EvidenceEchoModel(),
+            min_similarity_score=0.1,
+        )
+
+        events = list(workflow.stream("What rights can a person exercise?"))
+        tokens = "".join(event["content"] for event in events if event["type"] == "token")
+
+        self.assertNotIn("Source:", tokens)
+        self.assertIn("request access and correction", events[-1]["answer"])
+        self.assertEqual(tokens, events[-1]["answer"])
+
+    def test_nonstream_answer_retries_source_dump(self):
+        workflow = PolicyRAGWorkflow(
+            vector_store=FakeVectorStore(
+                [result("Customer Rights: request access or correction by email.", 0, "Customer Rights", 0.9)]
+            ),
+            chat_model=EvidenceEchoModel(),
+            min_similarity_score=0.1,
+        )
+
+        response = workflow.ask("What rights can a person exercise?")
+
+        self.assertNotIn("Source:", response["answer"])
+        self.assertIn("request access and correction", response["answer"])
 
     def test_stream_reports_ttft_and_final_citations(self):
         store = FakeVectorStore([result("policy fact", 8, "Rules", 0.9)])

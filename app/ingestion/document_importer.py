@@ -1,5 +1,6 @@
 import csv
 import os
+import re
 import sqlite3
 from itertools import islice
 from email import policy
@@ -35,6 +36,7 @@ class KnowledgeDocumentImporter:
     """Convert common enterprise files into source-preserving RAG chunks."""
 
     def __init__(self, chunk_size: int = 1_000, chunk_overlap: int = 150) -> None:
+        self.chunk_size = chunk_size
         self.splitter = RecursiveCharacterTextSplitter(
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
@@ -70,37 +72,82 @@ class KnowledgeDocumentImporter:
             [section for section in sections if section.page_content.strip()]
         )
         for number, chunk in enumerate(chunks, start=1):
+            if suffix == ".docx" and not chunk.page_content.startswith(
+                chunk.metadata["section"]
+            ):
+                chunk.page_content = f"{chunk.metadata['section']}\n{chunk.page_content}"
             chunk.metadata["chunk_number"] = number
         return chunks
 
     def _word_sections(self, path: Path, source_name: str) -> list[Document]:
         document = WordDocument(path)
         sections: list[Document] = []
+        blocks: list[tuple[int, str, list[str]]] = []
         heading = "Document"
+        level = 0
         lines: list[str] = []
 
-        def flush() -> None:
-            if lines:
-                sections.append(
-                    self._document("\n".join(lines), path, source_name, heading, 1)
-                )
+        def flush_block() -> None:
+            if lines or level:
+                blocks.append((level, heading, lines.copy()))
 
         for paragraph in document.paragraphs:
             text = paragraph.text.strip()
             if not text:
                 continue
-            if paragraph.style and paragraph.style.name.startswith("Heading"):
-                flush()
+            style = paragraph.style.name if paragraph.style else ""
+            if style.startswith("Heading"):
+                flush_block()
                 lines = []
                 heading = text
+                match = re.search(r"\d+", style)
+                level = int(match.group()) if match else 1
             else:
                 lines.append(text)
-        flush()
+        flush_block()
+
+        # Short child headings often form one list (for example, individual
+        # privacy rights). Keep the list with its parent so a broad question
+        # can retrieve the whole answer instead of one isolated right.
+        parent = ""
+        section_heading = ""
+        section_lines: list[str] = []
+        max_group_chars = max(self.chunk_size * 3, 2_400)
+
+        def flush_section() -> None:
+            if section_lines:
+                sections.append(
+                    self._document(
+                        "\n".join(section_lines), path, source_name,
+                        section_heading, 0,
+                    )
+                )
+
+        for block_level, block_heading, body in blocks:
+            block_lines = ([block_heading] if block_level else []) + body
+            if block_level == 1:
+                flush_section()
+                parent = block_heading
+                section_heading = block_heading
+                section_lines = block_lines
+            elif block_level > 1 and parent:
+                proposed_size = len("\n".join(section_lines + block_lines))
+                if section_lines and proposed_size > max_group_chars:
+                    flush_section()
+                    section_heading = block_heading
+                    section_lines = [parent] + block_lines
+                else:
+                    section_lines.extend(block_lines)
+            else:
+                flush_section()
+                section_heading = block_heading
+                section_lines = block_lines
+        flush_section()
         for table_number, table in enumerate(document.tables, start=1):
             rows = [" | ".join(cell.text.strip() for cell in row.cells) for row in table.rows]
             sections.append(
                 self._document(
-                    "\n".join(rows), path, source_name, f"Table {table_number}", 1
+                    "\n".join(rows), path, source_name, f"Table {table_number}", 0
                 )
             )
         return sections

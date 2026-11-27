@@ -201,14 +201,22 @@ support a conclusion, explicitly say that it needs human review.""",
             ]
             if not policies:
                 continue
-            policy_text = "\n\n".join(
-                f"Policy [{item['citation_id']}] — {item['source_document']} | "
-                f"{item['section']} | page {item['page']}\n{item['content'][:400]}"
-                for item in policies
+            policy_parts = []
+            for item in policies:
+                location = f"{item['source_document']} | {item['section']}"
+                if item["page"]:
+                    location += f" | page {item['page']}"
+                policy_parts.append(
+                    f"Policy [{item['citation_id']}] — {location}\n"
+                    f"{item['content'][:400]}"
+                )
+            policy_text = "\n\n".join(policy_parts)
+            uploaded_location = (
+                f"page {chunk.metadata['page']} | " if chunk.metadata["page"] else ""
             )
             parts.append(
                 f"   {packet_number}\n"
-                f"Uploaded document excerpt — page {chunk.metadata['page']} | "
+                f"Uploaded document excerpt — {uploaded_location}"
                 f"{chunk.metadata['section']}\n{chunk.page_content[:500]}\n\n"
                 f"Relevant policy evidence:\n{policy_text}"
             )

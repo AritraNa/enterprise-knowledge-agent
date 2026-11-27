@@ -96,7 +96,8 @@ def search_policy(query: str, limit: int) -> None:
         print(f"\nEvidence {position} (similarity: {score:.4f})")
         print(f"Source document: {metadata['source_document']}")
         print(f"Section: {metadata['section']}")
-        print(f"Page: {metadata['page']}")
+        if metadata["page"]:
+            print(f"Page: {metadata['page']}")
         print("Evidence:")
         print(document.page_content)
 
@@ -115,10 +116,10 @@ def ask_policy(question: str, limit: int) -> None:
     if citations:
         print("\nSources:")
         for citation in citations:
-            print(
-                f"[{citation['citation_id']}] {citation['source_document']} | "
-                f"{citation['section']} | page {citation['page']}"
-            )
+            location = f"{citation['source_document']} | {citation['section']}"
+            if citation["page"]:
+                location += f" | page {citation['page']}"
+            print(f"[{citation['citation_id']}] {location}")
 
 
 def main() -> None:

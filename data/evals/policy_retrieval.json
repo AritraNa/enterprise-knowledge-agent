@@ -13,5 +13,10 @@
     "question": "What documents are required to onboard a supplier?",
     "expected_policy_type": "Procurement",
     "expected_evidence_terms": ["supplier", "onboard"]
+  },
+  {
+    "question": "What rights can a person exercise over their personal data, and how do they submit a request?",
+    "expected_policy_type": "General",
+    "expected_evidence_terms": ["right to access", "right to correction", "right to delete"]
   }
 ]

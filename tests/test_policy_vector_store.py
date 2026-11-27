@@ -47,6 +47,34 @@ class _UnavailableDocumentEmbeddings:
         raise ConnectionError("embedding service unavailable")
 
 
+class _FixedDocumentEmbeddings:
+    def embed_documents(self, texts):
+        return [[0.1] for _ in texts]
+
+
+class _WriteResult:
+    def consume(self):
+        return None
+
+
+class _WriteSession:
+    def __init__(self):
+        self.queries: list[str] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return False
+
+    def execute_write(self, callback):
+        callback(self)
+
+    def run(self, query, **parameters):
+        self.queries.append(query)
+        return _WriteResult()
+
+
 class _SessionMustNotOpen:
     def __enter__(self):
         raise AssertionError("Graph mutation must not start before embeddings succeed")
@@ -108,6 +136,31 @@ class PolicyVectorStoreFallbackTests(unittest.TestCase):
 
         with self.assertRaises(ConnectionError):
             store.replace_source([document], source_hash="abc123")
+
+    def test_reindex_clears_old_chunks_before_writing_same_hash(self):
+        session = _WriteSession()
+        store = PolicyVectorStore.__new__(PolicyVectorStore)
+        store.driver = _Driver(session)
+        store._embeddings = _FixedDocumentEmbeddings()
+        document = Document(
+            page_content="Customer Rights\nRight to Access",
+            metadata={
+                "source_document": "privacy.docx",
+                "source_id": "privacy.docx",
+                "source_path": "/tmp/privacy.docx",
+                "page": 0,
+                "section": "Customer Rights",
+                "start_index": 0,
+                "chunk_number": 1,
+            },
+        )
+
+        store.replace_source([document], source_hash="abc123")
+
+        self.assertEqual(len(session.queries), 4)
+        self.assertIn("MERGE (document:PolicyDocument", session.queries[0])
+        self.assertIn("DETACH DELETE chunk", session.queries[1])
+        self.assertIn("MERGE (chunk:PolicyChunk", session.queries[2])
 
 
 if __name__ == "__main__":

@@ -208,12 +208,24 @@ class PolicyRAGWorkflow:
             key=lambda item: self._evidence_priority(ranking_question, item),
             reverse=True,
         )
+        list_question = bool(
+            re.search(
+                r"\b(rights|types|kinds|steps|requirements|categories)\b",
+                ranking_question,
+                re.I,
+            )
+        )
         for item in ranked_evidence:
             fingerprint = re.sub(r"\W+", " ", item["content"].casefold()).strip()
             if not fingerprint or fingerprint in seen_content:
                 continue
             location = (item["source_document"], item["section"], item["page"])
-            location_limit = 2 if "maintenance" in item["section"].casefold() else 1
+            if list_question:
+                location_limit = 3
+            elif "maintenance" in item["section"].casefold():
+                location_limit = 2
+            else:
+                location_limit = 1
             if location_counts.get(location, 0) >= location_limit:
                 deferred.append(item)
                 continue
@@ -378,6 +390,9 @@ class PolicyRAGWorkflow:
             self._messages(state["question"], evidence, state.get("history", []))
         )
         answer = str(response.content).strip()
+        answer = self._retry_evidence_dump(
+            state["question"], evidence, state.get("history", []), answer
+        )
         answer, chart = self._extract_bar_chart(state["question"], answer)
         answer = self._attach_missing_citations(answer, evidence)
         cited_ids = {int(value) for value in self._citation_pattern.findall(answer)}
@@ -485,8 +500,15 @@ class PolicyRAGWorkflow:
             if chart_requested:
                 continue
             raw_answer = "".join(answer_parts).lstrip()
+            if (
+                re.match(r"^\[\d+\]", raw_answer)
+                or self._looks_like_evidence_dump(raw_answer)
+            ):
+                continue
             for match in re.finditer(r"(?:\[\d+\])+(?:[.!?])?(?=\s|$)", raw_answer):
                 candidate = raw_answer[: match.end()]
+                if self._looks_like_evidence_dump(candidate):
+                    continue
                 cited_ids = {
                     int(value) for value in self._citation_pattern.findall(candidate)
                 }
@@ -505,6 +527,9 @@ class PolicyRAGWorkflow:
                     visible_answer = candidate
 
         answer = "".join(answer_parts).strip()
+        answer = self._retry_evidence_dump(
+            question, state["evidence"], state.get("history", []), answer
+        )
         answer, chart = self._extract_bar_chart(question, answer)
         answer = self._attach_missing_citations(answer, state["evidence"])
         cited_ids = {int(value) for value in self._citation_pattern.findall(answer)}
@@ -539,6 +564,43 @@ class PolicyRAGWorkflow:
                 started, retrieval_finished, first_token_at, completed, state
             ),
         }
+
+    @staticmethod
+    def _looks_like_evidence_dump(answer: str) -> bool:
+        return bool(
+            re.search(
+                r"(?im)^\s*(?:\[\d+\]|\d+)?\s*Source:\s*.+?\|\s*Section:",
+                answer,
+            )
+        )
+
+    def _retry_evidence_dump(
+        self,
+        question: str,
+        evidence: list[Evidence],
+        history: list[dict[str, str]],
+        answer: str,
+    ) -> str:
+        if not self._looks_like_evidence_dump(answer):
+            return answer
+        messages = self._messages(question, evidence, history)
+        messages.append(("assistant", answer))
+        messages.append(
+            (
+                "human",
+                "That copied the source excerpts instead of answering my question. "
+                "Give a concise answer in your own words, covering the relevant "
+                "points supported by the evidence, with citations. Do not include "
+                "Source, Section, or Page headers.",
+            )
+        )
+        retry = str(self._model().invoke(messages).content).strip()
+        if self._looks_like_evidence_dump(retry):
+            return (
+                "I found relevant evidence, but could not produce a reliable "
+                "summary. Please try again."
+            )
+        return retry
 
     _citation_pattern = re.compile(r"\[(\d+)\]")
 
@@ -656,7 +718,9 @@ class PolicyRAGWorkflow:
                 "You are an enterprise policy assistant. Answer only from the "
                 "provided evidence. Do not add facts, advice, or sources that are "
                 "not present. If evidence does not directly answer the question, "
-                "say so. Never assign responsibility unless the evidence explicitly "
+                "say so. Answer in your own words; do not reproduce the evidence "
+                "blocks or their Source, Section, and Page headers. Never assign "
+                "responsibility unless the evidence explicitly "
                 "does. Focus strictly on the subject requested; do not summarize "
                 "unrelated rows merely because they share an evidence passage. For "
                 "broad timeline questions, organize only the requested subject's "
@@ -960,11 +1024,13 @@ class PolicyRAGWorkflow:
 
     @staticmethod
     def _format_evidence(evidence: list[Evidence]) -> str:
-        return "\n\n".join(
-            (
+        blocks = []
+        for item in evidence:
+            location = f"Section: {item['section']}"
+            if item["page"]:
+                location += f" | Page: {item['page']}"
+            blocks.append(
                 f"[{item['citation_id']}] Source: {item['source_document']} | "
-                f"Section: {item['section']} | Page: {item['page']}\n"
-                f"{item['content']}"
+                f"{location}\n{item['content']}"
             )
-            for item in evidence
-        )
+        return "\n\n".join(blocks)
