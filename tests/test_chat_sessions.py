@@ -2,11 +2,69 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from app.workflows.chat_sessions import ChatSessionStore
 
 
 class ChatSessionStoreTests(unittest.TestCase):
+    def test_document_survives_restart_and_is_removed_with_chat(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "state.db"
+            upload = root / "proposal.pdf"
+            upload.write_bytes(b"proposal")
+            first = ChatSessionStore(db_path=path)
+            first.set_document("compliance", "session-one", upload, "proposal.pdf")
+            first.add_turn(
+                "compliance", "session-one", "What changed?", "The proposal changed.",
+                response={"document_name": "proposal.pdf", "citations": []},
+            )
+            first.close()
+
+            second = ChatSessionStore(db_path=path)
+            document = second.document("compliance", "session-one")
+            turns = second.turns("compliance", "session-one")
+            cleared = second.clear("compliance", "session-one")
+            second.close()
+
+            self.assertEqual(document["original_name"], "proposal.pdf")
+            self.assertEqual(turns[0]["document_name"], "proposal.pdf")
+            self.assertTrue(cleared)
+            self.assertFalse(upload.exists())
+
+    def test_replacing_document_removes_previous_upload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first_upload = root / "first.pdf"
+            second_upload = root / "second.pdf"
+            first_upload.write_bytes(b"first")
+            second_upload.write_bytes(b"second")
+            store = ChatSessionStore(db_path=root / "state.db")
+            store.set_document("compliance", "session-one", first_upload, "first.pdf")
+            store.set_document("compliance", "session-one", second_upload, "second.pdf")
+            document = store.document("compliance", "session-one")
+            store.close()
+
+            self.assertFalse(first_upload.exists())
+            self.assertTrue(second_upload.exists())
+            self.assertEqual(document["original_name"], "second.pdf")
+
+    def test_expired_document_is_pruned_with_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            upload = root / "proposal.pdf"
+            upload.write_bytes(b"proposal")
+            store = ChatSessionStore(db_path=root / "state.db", ttl_seconds=1)
+            with patch("app.workflows.chat_sessions.time", return_value=1000):
+                store.set_document("compliance", "session-one", upload, "proposal.pdf")
+            with patch("app.workflows.chat_sessions.time", return_value=1002):
+                document = store.document("compliance", "session-one")
+            store.close()
+
+            self.assertIsNone(document)
+            self.assertFalse(upload.exists())
+
     def test_history_is_isolated_and_bounded(self):
         store = ChatSessionStore(max_turns=2, ttl_seconds=60, db_path=":memory:")
         store.add_turn("policies", "one", "q1", "a1")

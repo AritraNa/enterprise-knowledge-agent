@@ -262,10 +262,13 @@ configured `ADMIN_API_KEY` in the `X-Admin-Key` header for `/v1/*` requests.
 - `POST /v1/policies/search` and `POST /v1/policies/ask` accept `query`,
   `limit`, and optional `policy_type`, `owner_department`, `effective_date`,
   and `status` metadata filters. `status` defaults to `active`.
-- `POST /v1/compliance/review` accepts a supported proposed document under `file` and an
-  optional multipart `instructions` field. It compares the document to active,
-  indexed policy clauses and returns a grounded review with citations. This is
-  surfaced in the Compliance Agent page.
+- `POST /v1/compliance/review` accepts a supported document under `file`, optional
+  multipart `instructions`, and an optional `session_id`. With a session ID, the
+  uploaded file is retained for follow-up requests that send the same ID and omit
+  `file`. The response returns the session ID and document name. The Compliance
+  Agent restores the attachment and answer history after reload; New chat clears
+  both. Inactive sessions and their retained files expire after
+  `CHAT_SESSION_TTL_SECONDS` (default: 3600 seconds).
 
 ### Document intelligence and comparison
 

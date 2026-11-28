@@ -1,9 +1,12 @@
 const page = document.body.dataset.page;
 const collection = document.body.dataset.collection;
 const operation = document.body.dataset.operation;
-const hasChatSession = operation === "ask" && !document.body.dataset.agent;
-const chatSessionStorageKey = hasChatSession ? `knowledge-agent:${collection}:session` : null;
+const isComplianceChat = document.body.dataset.agent === "compliance";
+const chatCollection = isComplianceChat ? "compliance" : collection;
+const hasChatSession = operation === "ask";
+const chatSessionStorageKey = hasChatSession ? `knowledge-agent:${chatCollection}:session` : null;
 let chatSessionId = chatSessionStorageKey ? sessionStorage.getItem(chatSessionStorageKey) : null;
+let complianceDocumentName = null;
 
 if (chatSessionStorageKey && !chatSessionId) {
   chatSessionId = typeof crypto.randomUUID === "function"
@@ -76,24 +79,76 @@ function appendChatMessage(content, sender = "assistant", type = "evidence", aut
   return message;
 }
 
+function renderComplianceRequest(documentName, instructions) {
+  const request = document.createElement("div");
+  request.className = "compliance-request";
+  if (documentName) {
+    const fileBadge = document.createElement("span");
+    fileBadge.className = "compliance-file-badge";
+    fileBadge.textContent = documentName;
+    request.append(fileBadge);
+  }
+  if (instructions) {
+    const focus = document.createElement("p");
+    focus.textContent = instructions;
+    request.append(focus);
+  }
+  return request;
+}
+
+function refreshComplianceAttachment() {
+  if (!isComplianceChat) return;
+  const form = document.querySelector("#operation-form");
+  const file = form?.querySelector("input[type=file]")?.files[0];
+  const status = form?.querySelector(".file-status");
+  const attachmentButton = form?.querySelector(".attachment-button");
+  const query = form?.querySelector("textarea");
+  const name = file?.name || complianceDocumentName;
+  if (status) status.textContent = file
+    ? `${file.name} · ${(file.size / 1024 / 1024).toFixed(1)} MB ready to review`
+    : name ? `${name} · available in this chat` : "No document attached.";
+  attachmentButton?.classList.toggle("has-file", Boolean(name));
+  attachmentButton?.setAttribute(
+    "aria-label",
+    name ? `Attached ${name}. Choose another document` : "Attach a document for compliance review",
+  );
+  if (query) query.placeholder = name
+    ? "Ask a follow-up about this document…"
+    : "Attach a document, then add a review focus (optional)…";
+  if (name) form?.classList.remove("chat-composer-centered");
+}
+
 async function restoreChatSession() {
   if (!chatSessionId || !hasChatSession) return;
   try {
     const response = await fetch(
-      `/v1/chat/sessions/${collection}/${encodeURIComponent(chatSessionId)}`,
+      `/v1/chat/sessions/${chatCollection}/${encodeURIComponent(chatSessionId)}`,
     );
     if (!response.ok) return;
     const session = await response.json();
+    if (isComplianceChat) {
+      complianceDocumentName = session.document_name || null;
+      refreshComplianceAttachment();
+    }
     if (!session.turns?.length) return;
     document.querySelector("#operation-form")?.classList.remove("chat-composer-centered");
     session.turns.forEach((turn) => {
-      appendChatMessage(turn.user, "user", "evidence", false);
       appendChatMessage(
-        renderAnswer({
-          answer: turn.assistant,
-          citations: turn.citations || [],
-          chart: turn.chart || null,
-        }),
+        isComplianceChat
+          ? renderComplianceRequest(turn.document_name, turn.user)
+          : turn.user,
+        "user", "evidence", false,
+      );
+      appendChatMessage(
+        isComplianceChat
+          ? renderComplianceReview({
+            assessment: turn.assistant, citations: turn.citations || [],
+          })
+          : renderAnswer({
+            answer: turn.assistant,
+            citations: turn.citations || [],
+            chart: turn.chart || null,
+          }),
         "assistant",
         "evidence",
         false,
@@ -112,9 +167,15 @@ async function startNewChat() {
     : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   sessionStorage.setItem(chatSessionStorageKey, chatSessionId);
   fetch(
-    `/v1/chat/sessions/${collection}/${encodeURIComponent(previousSessionId)}`,
+    `/v1/chat/sessions/${chatCollection}/${encodeURIComponent(previousSessionId)}`,
     { method: "DELETE" },
   ).catch(() => {});
+  if (isComplianceChat) {
+    complianceDocumentName = null;
+    const input = document.querySelector("#operation-form input[type=file]");
+    if (input) input.value = "";
+    refreshComplianceAttachment();
+  }
   const thread = document.querySelector(".chat-thread");
   thread?.querySelectorAll(".chat-message, .activity").forEach((element) => element.remove());
   const result = thread?.querySelector("#result");
@@ -232,6 +293,7 @@ function setupChatRoom() {
     const fileLabel = form.querySelector('label[for="document"]');
     const fileNote = form.querySelector(".form-note");
     if (fileInput && fileLabel) {
+      fileInput.required = false;
       fileLabel.className = "attachment-button";
       fileLabel.setAttribute("aria-label", "Attach a document for compliance review");
       fileLabel.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>`;
@@ -284,6 +346,8 @@ function showResult(content, type = "success") {
 
 function setLoading(button, loading, activity) {
   button.disabled = loading;
+  const newChatButton = document.querySelector(".new-chat-button");
+  if (newChatButton) newChatButton.disabled = loading;
   button.dataset.label ||= button.innerHTML;
   button.innerHTML = loading ? "Working…" : button.dataset.label;
   const chatThread = operation === "ask" && document.querySelector(".chat-thread");
@@ -675,6 +739,10 @@ function enhanceFileInput(form) {
   input.addEventListener("change", () => {
     const file = input.files[0];
     if (file && isChatAttachment) form.classList.remove("chat-composer-centered");
+    if (isChatAttachment) {
+      refreshComplianceAttachment();
+      return;
+    }
     status.textContent = file
       ? `${file.name} · ${(file.size / 1024 / 1024).toFixed(1)} MB ${isChatAttachment ? "ready to review" : "ready to index"}`
       : isChatAttachment ? "No document attached." : "Choose a file to begin.";
@@ -684,6 +752,10 @@ function enhanceFileInput(form) {
   });
   return () => {
     input.value = "";
+    if (isChatAttachment) {
+      refreshComplianceAttachment();
+      return;
+    }
     status.textContent = isChatAttachment ? "No document attached." : "Choose a file to begin.";
     attachmentButton?.classList.remove("has-file");
     attachmentButton?.setAttribute("aria-label", "Attach a document for compliance review");
@@ -911,24 +983,15 @@ if (page === "operation") {
         response = await fetch(`/v1/${collection}/upload`, { method: "POST", body: formData });
       } else if (document.body.dataset.agent === "compliance") {
         const file = form.querySelector("input[type=file]").files[0];
-        if (!file) throw new Error("Choose a document to review.");
         const instructions = form.querySelector("textarea").value.trim();
-        const request = document.createElement("div");
-        request.className = "compliance-request";
-        const fileBadge = document.createElement("span");
-        fileBadge.className = "compliance-file-badge";
-        fileBadge.textContent = file.name;
-        request.append(fileBadge);
-        if (instructions) {
-          const focus = document.createElement("p");
-          focus.textContent = instructions;
-          request.append(focus);
-        }
-        appendChatMessage(request, "user");
+        if (!file && !complianceDocumentName) throw new Error("Attach a document to start this chat.");
+        if (!file && !instructions) throw new Error("Enter a follow-up question about the attached document.");
+        appendChatMessage(renderComplianceRequest(file?.name || complianceDocumentName, instructions), "user");
         setLoading(button, true, activity);
         const formData = new FormData();
-        formData.append("file", file);
+        if (file) formData.append("file", file);
         formData.append("instructions", instructions);
+        formData.append("session_id", chatSessionId);
         form.querySelector("textarea").value = "";
         response = await fetch("/v1/compliance/review", { method: "POST", body: formData });
       } else {
@@ -992,12 +1055,29 @@ if (page === "operation") {
         activity.remove();
         await createAnswerAnimator(answer).finish(answerText);
         renderInlineCitations(answer, answerText, data.citations);
-        if (document.body.dataset.agent === "compliance") clearFileInput();
+        if (document.body.dataset.agent === "compliance") {
+          complianceDocumentName = data.document_name;
+          clearFileInput();
+        }
       } else {
         showResult(renderAnswer(data), "evidence");
       }
     } catch (error) {
       showResult(error.message, "error");
+      if (isComplianceChat && chatSessionId) {
+        try {
+          const sessionResponse = await fetch(
+            `/v1/chat/sessions/compliance/${encodeURIComponent(chatSessionId)}`,
+          );
+          if (sessionResponse.ok) {
+            const session = await sessionResponse.json();
+            complianceDocumentName = session.document_name || null;
+            clearFileInput();
+          }
+        } catch {
+          // Keep the selected file available when session lookup fails.
+        }
+      }
     } finally {
       setLoading(button, false, activity);
     }

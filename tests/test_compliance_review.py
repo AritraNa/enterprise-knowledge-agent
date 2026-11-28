@@ -11,7 +11,12 @@ from langchain_core.documents import Document
 from openai import APITimeoutError
 
 from app.api import server
-from app.workflows.compliance_review import ComplianceReviewWorkflow
+from app.workflows.compliance_review import (
+    ComplianceReviewWorkflow,
+    EmptyComplianceResponseError,
+    IncompleteComplianceResponseError,
+)
+from app.workflows.chat_sessions import ChatSessionStore
 
 
 def _document(content: str, section: str) -> Document:
@@ -28,6 +33,201 @@ class _VectorStore:
 
 
 class ComplianceReviewTests(unittest.TestCase):
+    def test_compliance_session_reuses_upload_and_restores_chat(self):
+        workflow = SimpleNamespace(review=Mock(return_value={
+            "assessment": "The document has an oversize event.", "citations": []
+        }))
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            sessions = ChatSessionStore(db_path=root / "state.db")
+            with (
+                patch.dict("os.environ", {"LOCAL_DEMO_MODE": "true"}),
+                patch.object(server, "_chat_sessions", sessions),
+                patch.object(server, "_compliance_workflow", workflow),
+                patch.object(server, "COMPLIANCE_UPLOAD_DIR", root / "uploads"),
+                patch.object(server.KnowledgeDocumentImporter, "load", return_value=[
+                    _document("review text", "Proposal")
+                ]) as load_document,
+                patch.object(server, "_metrics", SimpleNamespace(record=Mock())),
+            ):
+                client = TestClient(server.app)
+                first = client.post(
+                    "/v1/compliance/review",
+                    data={"session_id": "session-one", "instructions": "What happened?"},
+                    files={"file": ("proposal.pdf", b"proposal", "application/pdf")},
+                )
+                retained = list((root / "uploads").iterdir())
+                second = client.post(
+                    "/v1/compliance/review",
+                    data={"session_id": "session-one", "instructions": "And then?"},
+                )
+                restored = client.get("/v1/chat/sessions/compliance/session-one")
+                cleared = client.delete("/v1/chat/sessions/compliance/session-one")
+                after_clear = client.get("/v1/chat/sessions/compliance/session-one")
+                upload_removed = not retained[0].exists()
+            sessions.close()
+
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(first.json()["session_id"], "session-one")
+            self.assertEqual(second.status_code, 200)
+            self.assertEqual(second.json()["document_name"], "proposal.pdf")
+            self.assertEqual(load_document.call_count, 2)
+            self.assertEqual(workflow.review.call_count, 2)
+            self.assertEqual(len(retained), 1)
+            self.assertEqual(restored.json()["document_name"], "proposal.pdf")
+            self.assertEqual(len(restored.json()["turns"]), 2)
+            self.assertEqual(restored.json()["turns"][0]["document_name"], "proposal.pdf")
+            self.assertEqual(cleared.status_code, 204)
+            self.assertEqual(after_clear.json()["document_name"], None)
+            self.assertTrue(upload_removed)
+
+    def test_model_timeout_keeps_session_upload_for_retry(self):
+        request = httpx.Request("POST", "http://model.local/v1/chat/completions")
+        workflow = SimpleNamespace(review=Mock(side_effect=[
+            APITimeoutError(request=request),
+            {"assessment": "The retry succeeded.", "citations": []},
+        ]))
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            sessions = ChatSessionStore(db_path=root / "state.db")
+            with (
+                patch.dict("os.environ", {"LOCAL_DEMO_MODE": "true"}),
+                patch.object(server, "_chat_sessions", sessions),
+                patch.object(server, "_compliance_workflow", workflow),
+                patch.object(server, "COMPLIANCE_UPLOAD_DIR", root / "uploads"),
+                patch.object(server.KnowledgeDocumentImporter, "load", return_value=[
+                    _document("review text", "Proposal")
+                ]),
+                patch.object(server, "_metrics", SimpleNamespace(record=Mock())),
+            ):
+                client = TestClient(server.app)
+                failed = client.post(
+                    "/v1/compliance/review",
+                    data={"session_id": "session-one", "instructions": "Review it"},
+                    files={"file": ("proposal.pdf", b"proposal", "application/pdf")},
+                )
+                attached = client.get("/v1/chat/sessions/compliance/session-one")
+                retained = list((root / "uploads").iterdir())
+                retry = client.post(
+                    "/v1/compliance/review",
+                    data={"session_id": "session-one", "instructions": "Try again"},
+                )
+                sessions.clear("compliance", "session-one")
+            sessions.close()
+
+            self.assertEqual(failed.status_code, 504)
+            self.assertEqual(attached.json()["document_name"], "proposal.pdf")
+            self.assertEqual(len(retained), 1)
+            self.assertEqual(retry.status_code, 200)
+            self.assertEqual(retry.json()["assessment"], "The retry succeeded.")
+
+    def test_pdf_table_cells_restore_split_numbers(self):
+        normalize = ComplianceReviewWorkflow._normalize_pdf_cell
+        self.assertEqual(normalize("11\n5"), "115")
+        self.assertEqual(normalize("38\n."), "3.8")
+        self.assertEqual(normalize("142\n."), "14.2")
+
+    def test_document_question_uses_all_uploaded_rows_without_policy_search(self):
+        class NoPolicySearch:
+            def search_with_scores(self, *args, **kwargs):
+                raise AssertionError("A document-only question should not search policies")
+
+        model = SimpleNamespace(invoke=Mock(return_value=SimpleNamespace(
+            content="At 14:00, feed d95 was 115 mm (page 3)."
+        )))
+        workflow = ComplianceReviewWorkflow(
+            vector_store=NoPolicySearch(), chat_model=model
+        )
+        rows = [
+            Document(page_content="10:00 385 8.5 75 High Moisture", metadata={
+                "page": 1, "section": "Page 1"
+            }),
+            Document(page_content="14:00 415 3.8 115 Feed Oversize (d95 > 100 mm)", metadata={
+                "page": 3, "section": "Page 3"
+            }),
+            Document(page_content="15:30 210 15.0 85 Severe Choking", metadata={
+                "page": 4, "section": "Page 4"
+            }),
+        ]
+
+        result = workflow.review(
+            "mill.pdf", rows, "Was the feed oversized? Were there moisture surges?"
+        )
+
+        self.assertEqual(result["citations"], [])
+        self.assertIn("115 mm", result["assessment"])
+        prompt = model.invoke.call_args.args[0][1][1]
+        self.assertIn("10:00 385 8.5", prompt)
+        self.assertIn("14:00 415 3.8 115", prompt)
+        self.assertIn("15:30 210 15.0", prompt)
+
+    def test_openrouter_review_reserves_tokens_for_visible_answer(self):
+        workflow = ComplianceReviewWorkflow(vector_store=_VectorStore())
+        with (
+            patch.dict("os.environ", {
+                "CHAT_BASE_URL": "https://openrouter.ai/api/v1",
+                "COMPLIANCE_MODEL_MAX_TOKENS": "2048",
+            }),
+            patch("app.workflows.compliance_review.build_chat_model") as build_model,
+        ):
+            workflow._model()
+
+        self.assertEqual(build_model.call_args.kwargs["max_tokens"], 2048)
+        self.assertEqual(
+            build_model.call_args.kwargs["extra_body"],
+            {"reasoning": {"effort": "none"}},
+        )
+
+    def test_empty_model_assessment_is_rejected(self):
+        model = SimpleNamespace(invoke=Mock(return_value=SimpleNamespace(content="")))
+        workflow = ComplianceReviewWorkflow(
+            vector_store=_VectorStore(), chat_model=model
+        )
+
+        with self.assertRaises(EmptyComplianceResponseError):
+            workflow.review("proposal.pdf", [_document("Proposed security process", "Proposal")])
+
+    def test_reasoning_budget_exhaustion_is_identified(self):
+        model = SimpleNamespace(invoke=Mock(return_value=SimpleNamespace(
+            content="", response_metadata={"finish_reason": "length"}
+        )))
+        workflow = ComplianceReviewWorkflow(
+            vector_store=_VectorStore(), chat_model=model
+        )
+
+        with self.assertRaisesRegex(EmptyComplianceResponseError, "output budget"):
+            workflow.review("proposal.pdf", [_document("Proposed security process", "Proposal")])
+
+    def test_partial_model_assessment_is_rejected(self):
+        response = SimpleNamespace(
+            content="A partial finding",
+            response_metadata={"finish_reason": "length"},
+        )
+        with self.assertRaises(IncompleteComplianceResponseError):
+            ComplianceReviewWorkflow._assessment_text(response)
+
+    def test_empty_model_assessment_returns_error_instead_of_blank_bubble(self):
+        workflow = SimpleNamespace(review=Mock(side_effect=EmptyComplianceResponseError()))
+        with TemporaryDirectory() as upload_dir:
+            with (
+                patch.dict("os.environ", {"LOCAL_DEMO_MODE": "true"}),
+                patch.object(server, "_compliance_workflow", workflow),
+                patch.object(server, "COMPLIANCE_UPLOAD_DIR", Path(upload_dir)),
+                patch.object(server.KnowledgeDocumentImporter, "load", return_value=[
+                    _document("review text", "Proposal")
+                ]),
+                patch.object(server, "_metrics", SimpleNamespace(record=Mock())),
+            ):
+                response = TestClient(server.app).post(
+                    "/v1/compliance/review",
+                    files={"file": ("proposal.pdf", b"placeholder", "application/pdf")},
+                )
+                remaining_files = list(Path(upload_dir).iterdir())
+
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("returned no answer", response.json()["detail"])
+        self.assertEqual(remaining_files, [])
+
     def test_each_candidate_excerpt_keeps_its_own_policy_evidence(self):
         workflow = ComplianceReviewWorkflow(vector_store=_VectorStore())
         candidates = [

@@ -39,7 +39,11 @@ from app.observability.metrics import MetricsStore
 from app.retrieval.employee_vector_store import EmployeeVectorStore
 from app.retrieval.policy_vector_store import PolicyVectorStore
 from app.workflows.employee_rag import EmployeeRAGWorkflow
-from app.workflows.compliance_review import ComplianceReviewWorkflow
+from app.workflows.compliance_review import (
+    ComplianceReviewWorkflow,
+    EmptyComplianceResponseError,
+    IncompleteComplianceResponseError,
+)
 from app.workflows.policy_rag import PolicyRAGWorkflow
 from app.workflows.chat_sessions import ChatSessionStore
 from app.workflows.chat_model import build_chat_model
@@ -251,12 +255,14 @@ class ChatTurnResponse(BaseModel):
     assistant: str
     citations: list[Citation] = Field(default_factory=list)
     chart: BarChartResponse | None = None
+    document_name: str | None = None
 
 
 class ChatSessionResponse(BaseModel):
-    collection: Literal["policies", "employees"]
+    collection: Literal["policies", "employees", "compliance"]
     session_id: str
     turns: list[ChatTurnResponse]
+    document_name: str | None = None
 
 
 class IngestResponse(BaseModel):
@@ -279,6 +285,7 @@ class DeletePolicyResponse(BaseModel):
 
 
 class ComplianceReviewResponse(BaseModel):
+    session_id: str | None = None
     document_name: str
     assessment: str
     citations: list[Citation]
@@ -660,14 +667,35 @@ def stream_policy_answer(request: PolicyQueryRequest) -> StreamingResponse:
 @app.post("/v1/compliance/review", response_model=ComplianceReviewResponse)
 async def review_compliance_document(
     file: Annotated[
-        UploadFile,
+        UploadFile | None,
         File(description="A supported document to compare with indexed policies"),
-    ],
+    ] = None,
     instructions: Annotated[str | None, Form()] = None,
+    session_id: Annotated[
+        str | None,
+        Form(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"),
+    ] = None,
 ) -> ComplianceReviewResponse:
-    stored_path, original_name = await _save_upload(
-        file, COMPLIANCE_UPLOAD_DIR, SUPPORTED_DOCUMENT_EXTENSIONS
-    )
+    new_upload = file is not None
+    retained = False
+    if file is not None:
+        stored_path, original_name = await _save_upload(
+            file, COMPLIANCE_UPLOAD_DIR, SUPPORTED_DOCUMENT_EXTENSIONS
+        )
+    elif session_id is not None:
+        document = _chat_sessions.document("compliance", session_id)
+        if document is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="This chat has no uploaded document. Attach a file first.",
+            )
+        stored_path = Path(document["stored_path"])
+        original_name = document["original_name"]
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Attach a file to start a compliance chat.",
+        )
     try:
         try:
             candidate_chunks = await run_in_threadpool(
@@ -679,6 +707,12 @@ async def review_compliance_document(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Unable to extract text from the uploaded document.",
             ) from error
+
+        if new_upload and session_id is not None:
+            _chat_sessions.set_document(
+                "compliance", session_id, stored_path, original_name
+            )
+            retained = True
 
         result = await run_in_threadpool(
             _compliance_workflow.review,
@@ -698,6 +732,12 @@ async def review_compliance_document(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The compliance model is unavailable. Please try again later.",
         ) from error
+    except (EmptyComplianceResponseError, IncompleteComplianceResponseError) as error:
+        logger.warning("Compliance model returned no complete assessment for %s", original_name)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(error) or "The compliance model returned no answer.",
+        ) from error
     except HTTPException:
         raise
     except Exception as error:
@@ -707,9 +747,11 @@ async def review_compliance_document(
             detail="Unable to complete the compliance review.",
         ) from error
     finally:
-        _remove_upload(stored_path)
+        if new_upload and not retained:
+            _remove_upload(stored_path)
 
-    return ComplianceReviewResponse(
+    response = ComplianceReviewResponse(
+        session_id=session_id,
         document_name=original_name,
         assessment=result["assessment"],
         citations=[
@@ -722,6 +764,18 @@ async def review_compliance_document(
             for item in result["citations"]
         ],
     )
+    if session_id is not None:
+        _chat_sessions.add_turn(
+            "compliance",
+            session_id,
+            instructions or "Review the attached document.",
+            response.assessment,
+            response={
+                "citations": [citation.model_dump() for citation in response.citations],
+                "document_name": original_name,
+            },
+        )
+    return response
 
 
 @app.post("/v1/employees/ask", response_model=AskResponse)
@@ -755,18 +809,23 @@ def ask_employees(
     response_model=ChatSessionResponse,
 )
 def get_chat_session(
-    collection: Literal["policies", "employees"], session_id: str
+    collection: Literal["policies", "employees", "compliance"], session_id: str
 ) -> ChatSessionResponse:
+    document = (
+        _chat_sessions.document("compliance", session_id)
+        if collection == "compliance" else None
+    )
     return ChatSessionResponse(
         collection=collection,
         session_id=session_id,
         turns=_chat_sessions.turns(collection, session_id),
+        document_name=document["original_name"] if document else None,
     )
 
 
 @app.delete("/v1/chat/sessions/{collection}/{session_id}", status_code=204)
 def clear_chat_session(
-    collection: Literal["policies", "employees"], session_id: str
+    collection: Literal["policies", "employees", "compliance"], session_id: str
 ) -> None:
     _chat_sessions.clear(collection, session_id)
 

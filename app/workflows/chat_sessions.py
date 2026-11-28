@@ -1,10 +1,13 @@
 import json
+import logging
 import os
 import sqlite3
 from pathlib import Path
 from threading import RLock
 from time import time
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class ChatSessionStore:
@@ -50,6 +53,16 @@ class ChatSessionStore:
             "CREATE INDEX IF NOT EXISTS chat_turn_lookup "
             "ON chat_turns(collection, session_id, id)"
         )
+        self._connection.execute(
+            """CREATE TABLE IF NOT EXISTS session_documents (
+                collection TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                stored_path TEXT NOT NULL,
+                original_name TEXT NOT NULL,
+                last_used_at REAL NOT NULL,
+                PRIMARY KEY (collection, session_id)
+            )"""
+        )
         columns = {
             row["name"] for row in self._connection.execute("PRAGMA table_info(chat_turns)")
         }
@@ -92,6 +105,7 @@ class ChatSessionStore:
                         "assistant": row["assistant_message"],
                         "citations": response.get("citations", []),
                         "chart": response.get("chart"),
+                        "document_name": response.get("document_name"),
                     }
                 )
             return turns
@@ -130,20 +144,100 @@ class ChatSessionStore:
 
     def clear(self, collection: str, session_id: str) -> bool:
         with self._lock:
+            document = self._connection.execute(
+                "SELECT stored_path FROM session_documents "
+                "WHERE collection = ? AND session_id = ?",
+                (collection, session_id),
+            ).fetchone()
             cursor = self._connection.execute(
                 "DELETE FROM chat_turns WHERE collection = ? AND session_id = ?",
                 (collection, session_id),
             )
+            self._connection.execute(
+                "DELETE FROM session_documents WHERE collection = ? AND session_id = ?",
+                (collection, session_id),
+            )
             self._connection.commit()
-            return cursor.rowcount > 0
+            if document:
+                self._remove_document(Path(document["stored_path"]))
+            return cursor.rowcount > 0 or document is not None
+
+    def document(self, collection: str, session_id: str) -> dict[str, str] | None:
+        """Return the retained upload, refreshing its session lifetime."""
+        with self._lock:
+            self._prune()
+            row = self._connection.execute(
+                "SELECT stored_path, original_name FROM session_documents "
+                "WHERE collection = ? AND session_id = ?",
+                (collection, session_id),
+            ).fetchone()
+            if not row:
+                return None
+            path = Path(row["stored_path"])
+            if not path.is_file():
+                self._connection.execute(
+                    "DELETE FROM session_documents WHERE collection = ? AND session_id = ?",
+                    (collection, session_id),
+                )
+                self._connection.commit()
+                return None
+            self._connection.execute(
+                "UPDATE session_documents SET last_used_at = ? "
+                "WHERE collection = ? AND session_id = ?",
+                (time(), collection, session_id),
+            )
+            self._connection.commit()
+            return {"stored_path": str(path), "original_name": row["original_name"]}
+
+    def set_document(
+        self, collection: str, session_id: str, stored_path: Path, original_name: str
+    ) -> None:
+        """Attach a successfully extracted upload to a session."""
+        with self._lock:
+            self._prune()
+            previous = self._connection.execute(
+                "SELECT stored_path FROM session_documents "
+                "WHERE collection = ? AND session_id = ?",
+                (collection, session_id),
+            ).fetchone()
+            self._connection.execute(
+                """INSERT INTO session_documents(
+                    collection, session_id, stored_path, original_name, last_used_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(collection, session_id) DO UPDATE SET
+                    stored_path = excluded.stored_path,
+                    original_name = excluded.original_name,
+                    last_used_at = excluded.last_used_at""",
+                (collection, session_id, str(stored_path.resolve()), original_name, time()),
+            )
+            self._connection.commit()
+            if previous and previous["stored_path"] != str(stored_path.resolve()):
+                self._remove_document(Path(previous["stored_path"]))
 
     def close(self) -> None:
         with self._lock:
             self._connection.close()
 
     def _prune(self) -> None:
+        expired = self._connection.execute(
+            "SELECT stored_path FROM session_documents WHERE last_used_at < ?",
+            (time() - self.ttl_seconds,),
+        ).fetchall()
+        self._connection.execute(
+            "DELETE FROM session_documents WHERE last_used_at < ?",
+            (time() - self.ttl_seconds,),
+        )
         self._connection.execute(
             "DELETE FROM chat_turns WHERE last_used_at < ?",
             (time() - self.ttl_seconds,),
         )
         self._connection.commit()
+        for row in expired:
+            self._remove_document(Path(row["stored_path"]))
+
+    @staticmethod
+    def _remove_document(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Unable to remove expired chat document %s", path)

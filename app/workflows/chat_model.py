@@ -19,6 +19,7 @@ def build_chat_model(
     timeout_seconds: float | None = None,
     max_tokens: int | None = None,
     max_retries: int = 1,
+    extra_body: dict[str, Any] | None = None,
 ) -> ChatOpenAI:
     """Build the generation model independently from the embedding provider.
 
@@ -61,12 +62,12 @@ def build_chat_model(
             "generating answers."
         )
 
-    extra_body: dict[str, Any] = {}
+    request_extra_body: dict[str, Any] = dict(extra_body or {})
     if adapter_path := os.getenv("CHAT_ADAPTER_PATH"):
-        extra_body["adapters"] = adapter_path
+        request_extra_body["adapters"] = adapter_path
     if "ollama" in provider:
         if keep_alive := os.getenv("OLLAMA_KEEP_ALIVE"):
-            extra_body["keep_alive"] = keep_alive
+            request_extra_body["keep_alive"] = keep_alive
 
     return ChatOpenAI(
         model=model,
@@ -81,5 +82,5 @@ def build_chat_model(
         ),
         max_tokens=max_tokens,
         max_retries=max_retries,
-        extra_body=extra_body or None,
+        extra_body=request_extra_body or None,
     )

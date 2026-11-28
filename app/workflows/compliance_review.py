@@ -10,6 +10,14 @@ from app.retrieval.policy_vector_store import PolicyVectorStore
 from app.workflows.chat_model import build_chat_model
 
 
+class EmptyComplianceResponseError(RuntimeError):
+    """The model returned no user-visible assessment."""
+
+
+class IncompleteComplianceResponseError(RuntimeError):
+    """The model stopped before completing its assessment."""
+
+
 class ComplianceEvidence(TypedDict):
     packet_number: int
     citation_id: int
@@ -42,6 +50,17 @@ class ComplianceReviewWorkflow:
                 "assessment": "I could not extract reviewable text from the uploaded document.",
                 "citations": [],
             }
+
+        # A document question needs the document's actual rows. Comparing a
+        # handful of sampled rows with unrelated policies can hide the answer.
+        if "?" in instructions and not re.search(
+            r"\b(policy|policies|compliance|comply|requirement|clause)\b",
+            instructions,
+            re.IGNORECASE,
+        ):
+            return self._answer_document_question(
+                document_name, candidate_chunks, instructions
+            )
 
         sampled_chunks = self._sample_chunks(candidate_chunks, focus=instructions)
         evidence = self._retrieve_policy_evidence(sampled_chunks)
@@ -83,7 +102,7 @@ support a conclusion, explicitly say that it needs human review.""",
                 ),
             ]
         )
-        assessment = str(response.content).strip()
+        assessment = self._assessment_text(response)
         cited_ids = {int(value) for value in re.findall(r"\[(\d+)\]", assessment)}
         return {
             "assessment": assessment,
@@ -91,6 +110,122 @@ support a conclusion, explicitly say that it needs human review.""",
                 item for item in evidence if item["citation_id"] in cited_ids
             ],
         }
+
+    def _answer_document_question(
+        self,
+        document_name: str,
+        candidate_chunks: list[Document],
+        instructions: str,
+    ) -> dict:
+        table_rows = self._format_pdf_table_rows(candidate_chunks)
+        excerpts = self._format_uploaded_excerpts(
+            candidate_chunks, instructions, max_chars=6_000 if table_rows else 18_000
+        )
+        response = self._model().invoke([
+            (
+                "system",
+                "Answer each question directly using only the uploaded document. "
+                "Give exact values and timestamps from the relevant rows, and cite "
+                "the uploaded page number for each finding. PDF table cells may be "
+                "split across lines; use the normalized table rows for numbers "
+                "when present. Check event labels against numeric values. "
+                "Do not invent thresholds, reverse chronological order, or claim "
+                "that a row is missing when it appears in the excerpts. Answer "
+                "each question in one short bullet. Use at most 120 words total. "
+                "If a value is unclear, say so.",
+            ),
+            (
+                "human",
+                f"Uploaded document: {document_name}\n"
+                f"Questions: {instructions}\n\n"
+                f"Normalized table rows:\n{table_rows or 'None extracted'}\n\n"
+                f"Uploaded excerpts:\n{excerpts}",
+            ),
+        ])
+        return {"assessment": self._assessment_text(response), "citations": []}
+
+    @staticmethod
+    def _assessment_text(response: object) -> str:
+        assessment = str(getattr(response, "content", "") or "").strip()
+        finish_reason = getattr(response, "response_metadata", {}).get("finish_reason")
+        if not assessment:
+            if finish_reason == "length":
+                raise EmptyComplianceResponseError(
+                    "The compliance model used its entire output budget before "
+                    "writing an answer."
+                )
+            raise EmptyComplianceResponseError("The compliance model returned no answer.")
+        if finish_reason == "length":
+            raise IncompleteComplianceResponseError(
+                "The compliance model stopped before completing its answer."
+            )
+        return assessment
+
+    @classmethod
+    def _format_uploaded_excerpts(
+        cls, chunks: list[Document], focus: str, max_chars: int = 18_000
+    ) -> str:
+        selected = chunks
+        if sum(len(chunk.page_content) for chunk in chunks) > max_chars:
+            selected = cls._sample_chunks(chunks, limit=12, focus=focus)
+        parts = []
+        remaining = max_chars
+        for chunk in selected:
+            location = f"page {chunk.metadata.get('page') or 'unknown'}"
+            section = chunk.metadata.get("section")
+            if section and section != f"Page {chunk.metadata.get('page')}":
+                location += f" | {section}"
+            excerpt = chunk.page_content[:remaining]
+            if not excerpt:
+                break
+            parts.append(f"[{location}]\n{excerpt}")
+            remaining -= len(excerpt)
+        return "\n\n".join(parts)
+
+    @staticmethod
+    def _normalize_pdf_cell(value: str | None) -> str:
+        compact = re.sub(r"\s+", "", value or "")
+        # Some narrow PDF cells extract 3.8 as "38\n." and 115 as "11\n5".
+        if compact.endswith(".") and compact[:-1].isdigit() and len(compact) > 2:
+            return f"{compact[:-2]}.{compact[-2]}"
+        return compact
+
+    @classmethod
+    def _format_pdf_table_rows(cls, chunks: list[Document]) -> str:
+        source_path = chunks[0].metadata.get("source_path") if chunks else None
+        if not source_path or not str(source_path).casefold().endswith(".pdf"):
+            return ""
+
+        import pymupdf
+
+        columns = (
+            "time", "capacity_tph", "feed_moisture_percent", "feed_d95_mm",
+            "product_fineness_r90", "specific_power_kwh_per_t",
+            "inlet_gas_temp_c", "outlet_gas_temp_c", "mill_delta_p_mbar",
+            "table_tip_speed_m_per_s", "hydraulic_pressure_bar", "event",
+        )
+        rows: list[str] = []
+        with pymupdf.open(source_path) as pdf:
+            for page_number, page in enumerate(pdf, start=1):
+                for table in page.find_tables().tables:
+                    extracted = table.extract()
+                    if not extracted or len(extracted[0]) != len(columns):
+                        continue
+                    header = "".join(cls._normalize_pdf_cell(cell).casefold()
+                                     for cell in extracted[0])
+                    if "times" not in header or "mois" not in header:
+                        continue
+                    for cells in extracted[1:]:
+                        if len(cells) != len(columns):
+                            continue
+                        values = [cls._normalize_pdf_cell(cell) for cell in cells]
+                        if not re.fullmatch(r"\d{1,2}:\d{2}", values[0]):
+                            continue
+                        row = " | ".join(
+                            f"{name}={value}" for name, value in zip(columns, values)
+                        )
+                        rows.append(f"page {page_number} | {row}")
+        return "\n".join(rows)[:8_000]
 
     def _retrieve_policy_evidence(
         self, candidate_chunks: Iterable[Document]
@@ -180,12 +315,21 @@ support a conclusion, explicitly say that it needs human review.""",
 
     def _model(self) -> ChatOpenAI:
         if self.chat_model is None:
+            # OpenRouter counts hidden reasoning against max_tokens. This
+            # review needs user-visible findings rather than a reasoning trace.
+            base_url = os.getenv("CHAT_BASE_URL") or os.getenv("OLLAMA_BASE_URL", "")
+            extra_body = (
+                {"reasoning": {"effort": "none"}}
+                if "openrouter.ai" in base_url.casefold()
+                else None
+            )
             self.chat_model = build_chat_model(
                 timeout_seconds=float(
                     os.getenv("COMPLIANCE_MODEL_TIMEOUT_SECONDS", "300")
                 ),
-                max_tokens=int(os.getenv("COMPLIANCE_MODEL_MAX_TOKENS", "768")),
+                max_tokens=int(os.getenv("COMPLIANCE_MODEL_MAX_TOKENS", "4096")),
                 max_retries=0,
+                extra_body=extra_body,
             )
         return self.chat_model
 
