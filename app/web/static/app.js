@@ -645,8 +645,8 @@ async function renderStreamingAnswer(response, activity) {
   const answer = document.createElement("div");
   answer.className = "answer";
   wrapper.append(answer);
-  const message = appendChatMessage(wrapper, "assistant", "evidence");
   const animator = createAnswerAnimator(answer);
+  let message = null;
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -679,6 +679,7 @@ async function renderStreamingAnswer(response, activity) {
       const event = JSON.parse(line);
       if (event.type === "error") throw new Error(event.detail);
       if (event.type === "token") {
+        if (!message) message = appendChatMessage(wrapper, "assistant", "evidence");
         streamedAnswer += event.content;
         updateVisibleStream();
         activity.remove();
