@@ -1,8 +1,10 @@
+import json
 import os
 import sqlite3
 from pathlib import Path
 from threading import RLock
 from time import time
+from typing import Any
 
 
 class ChatSessionStore:
@@ -48,15 +50,27 @@ class ChatSessionStore:
             "CREATE INDEX IF NOT EXISTS chat_turn_lookup "
             "ON chat_turns(collection, session_id, id)"
         )
+        columns = {
+            row["name"] for row in self._connection.execute("PRAGMA table_info(chat_turns)")
+        }
+        if "response_json" not in columns:
+            self._connection.execute("ALTER TABLE chat_turns ADD COLUMN response_json TEXT")
         self._connection.commit()
 
     def history(self, collection: str, session_id: str) -> list[dict[str, str]]:
+        return [
+            {"user": turn["user"], "assistant": turn["assistant"]}
+            for turn in self.turns(collection, session_id)
+        ]
+
+    def turns(self, collection: str, session_id: str) -> list[dict[str, Any]]:
+        """Return answer presentation data alongside conversation text."""
         with self._lock:
             self._prune()
             now = time()
             rows = self._connection.execute(
                 """
-                SELECT id, user_message, assistant_message FROM chat_turns
+                SELECT id, user_message, assistant_message, response_json FROM chat_turns
                 WHERE collection = ? AND session_id = ?
                 ORDER BY id DESC LIMIT ?
                 """,
@@ -69,10 +83,18 @@ class ChatSessionStore:
                     (now, collection, session_id),
                 )
                 self._connection.commit()
-            return [
-                {"user": row["user_message"], "assistant": row["assistant_message"]}
-                for row in reversed(rows)
-            ]
+            turns = []
+            for row in reversed(rows):
+                response = json.loads(row["response_json"]) if row["response_json"] else {}
+                turns.append(
+                    {
+                        "user": row["user_message"],
+                        "assistant": row["assistant_message"],
+                        "citations": response.get("citations", []),
+                        "chart": response.get("chart"),
+                    }
+                )
+            return turns
 
     def add_turn(
         self,
@@ -80,6 +102,7 @@ class ChatSessionStore:
         session_id: str,
         user_message: str,
         assistant_message: str,
+        response: dict[str, Any] | None = None,
     ) -> None:
         with self._lock:
             self._prune()
@@ -87,9 +110,12 @@ class ChatSessionStore:
             self._connection.execute(
                 """INSERT INTO chat_turns(
                     collection, session_id, user_message, assistant_message,
-                    created_at, last_used_at
-                ) VALUES (?, ?, ?, ?, ?, ?)""",
-                (collection, session_id, user_message, assistant_message, now, now),
+                    created_at, last_used_at, response_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    collection, session_id, user_message, assistant_message,
+                    now, now, json.dumps(response) if response is not None else None,
+                ),
             )
             self._connection.execute(
                 """DELETE FROM chat_turns

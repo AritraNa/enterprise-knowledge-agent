@@ -249,6 +249,8 @@ class EmployeeAnalyticsResponse(BaseModel):
 class ChatTurnResponse(BaseModel):
     user: str
     assistant: str
+    citations: list[Citation] = Field(default_factory=list)
+    chart: BarChartResponse | None = None
 
 
 class ChatSessionResponse(BaseModel):
@@ -590,7 +592,10 @@ def ask_policies(request: PolicyQueryRequest) -> AskResponse:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Policy answer service is unavailable.",
         ) from error
-    _chat_sessions.add_turn("policies", session_id, request.query, result["answer"])
+    _chat_sessions.add_turn(
+        "policies", session_id, request.query, result["answer"],
+        response=_chat_turn_metadata(result),
+    )
     return _ask_response("policies", session_id, result)
 
 
@@ -615,7 +620,8 @@ def stream_policy_answer(request: PolicyQueryRequest) -> StreamingResponse:
                 if event.get("type") == "done":
                     event["session_id"] = session_id
                     _chat_sessions.add_turn(
-                        "policies", session_id, request.query, event["answer"]
+                        "policies", session_id, request.query, event["answer"],
+                        response=_chat_turn_metadata(event),
                     )
                     metrics = event.get("metrics", {})
                     _metrics.record(
@@ -737,7 +743,10 @@ def ask_employees(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Employee answer service is unavailable.",
         ) from error
-    _chat_sessions.add_turn("employees", session_id, request.query, result["answer"])
+    _chat_sessions.add_turn(
+        "employees", session_id, request.query, result["answer"],
+        response=_chat_turn_metadata(result),
+    )
     return _ask_response("employees", session_id, result)
 
 
@@ -751,7 +760,7 @@ def get_chat_session(
     return ChatSessionResponse(
         collection=collection,
         session_id=session_id,
-        turns=_chat_sessions.history(collection, session_id),
+        turns=_chat_sessions.turns(collection, session_id),
     )
 
 
@@ -1197,6 +1206,22 @@ def _ask_response(
             for item in result["citations"]
         ],
     )
+
+
+def _chat_turn_metadata(result: dict) -> dict:
+    """Persist only citation labels and chart data, never source excerpts."""
+    return {
+        "citations": [
+            {
+                "citation_id": item["citation_id"],
+                "source_document": item["source_document"],
+                "section": item["section"],
+                "page": item["page"] or None,
+            }
+            for item in result.get("citations", [])
+        ],
+        "chart": result.get("chart"),
+    }
 
 
 def _resolve_session_id(session_id: str | None) -> str:

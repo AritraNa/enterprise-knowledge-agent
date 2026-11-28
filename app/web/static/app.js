@@ -57,7 +57,7 @@ function setupSourcePicker() {
 
 setupSourcePicker();
 
-function appendChatMessage(content, sender = "assistant", type = "evidence") {
+function appendChatMessage(content, sender = "assistant", type = "evidence", autoScroll = true) {
   const thread = document.querySelector(".chat-thread");
   if (!thread) return;
   const message = document.createElement("article");
@@ -68,7 +68,7 @@ function appendChatMessage(content, sender = "assistant", type = "evidence") {
     message.append(content);
   }
   thread.append(message);
-  if (sender === "assistant") {
+  if (sender === "assistant" && autoScroll) {
     requestAnimationFrame(() => {
       message.scrollIntoView({ behavior: "smooth", block: "end" });
     });
@@ -87,8 +87,17 @@ async function restoreChatSession() {
     if (!session.turns?.length) return;
     document.querySelector("#operation-form")?.classList.remove("chat-composer-centered");
     session.turns.forEach((turn) => {
-      appendChatMessage(turn.user, "user");
-      appendChatMessage(turn.assistant, "assistant");
+      appendChatMessage(turn.user, "user", "evidence", false);
+      appendChatMessage(
+        renderAnswer({
+          answer: turn.assistant,
+          citations: turn.citations || [],
+          chart: turn.chart || null,
+        }),
+        "assistant",
+        "evidence",
+        false,
+      );
     });
   } catch {
     // A session can start normally even when restoration is unavailable.
