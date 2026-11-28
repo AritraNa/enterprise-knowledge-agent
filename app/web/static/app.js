@@ -368,18 +368,31 @@ function renderInlineCitations(container, text, citations = []) {
   const sources = new Map(citations.map((citation) => [citation.citation_id, citation]));
   const content = document.createDocumentFragment();
   let lastIndex = 0;
-  for (const match of text.matchAll(/\[(\d+)\]/g)) {
-    const source = sources.get(Number(match[1]));
-    content.append(document.createTextNode(text.slice(lastIndex, match.index)));
-    const badge = document.createElement("sup");
-    badge.className = "inline-citation";
-    badge.textContent = match[1];
-    badge.setAttribute("aria-label", `Citation ${match[1]}`);
-    if (source) badge.title = displaySource(source);
-    content.append(badge);
+  let bold = null;
+  for (const match of text.matchAll(/\*\*|\[(\d+)\]/g)) {
+    const parent = bold || content;
+    parent.append(document.createTextNode(text.slice(lastIndex, match.index)));
+    if (match[0] === "**") {
+      if (bold) {
+        bold = null;
+      } else if (text.indexOf("**", match.index + 2) !== -1) {
+        bold = document.createElement("strong");
+        content.append(bold);
+      } else {
+        parent.append(document.createTextNode("**"));
+      }
+    } else {
+      const source = sources.get(Number(match[1]));
+      const badge = document.createElement("sup");
+      badge.className = "inline-citation";
+      badge.textContent = match[1];
+      badge.setAttribute("aria-label", `Citation ${match[1]}`);
+      if (source) badge.title = displaySource(source);
+      parent.append(badge);
+    }
     lastIndex = match.index + match[0].length;
   }
-  content.append(document.createTextNode(text.slice(lastIndex)));
+  (bold || content).append(document.createTextNode(text.slice(lastIndex)));
   container.replaceChildren(content);
 }
 

@@ -573,7 +573,7 @@ def employee_analytics(
 @app.post("/v1/policies/ask", response_model=AskResponse)
 def ask_policies(request: PolicyQueryRequest) -> AskResponse:
     session_id = _resolve_session_id(request.session_id)
-    history = _chat_sessions.history("policies", session_id)
+    history = _chat_sessions.turns("policies", session_id)
     try:
         result = _policy_workflow.ask(
             request.query,
@@ -609,7 +609,7 @@ def stream_policy_answer(request: PolicyQueryRequest) -> StreamingResponse:
         "status": request.status,
     }
     session_id = _resolve_session_id(request.session_id)
-    history = _chat_sessions.history("policies", session_id)
+    history = _chat_sessions.turns("policies", session_id)
 
     def events():
         started = perf_counter()

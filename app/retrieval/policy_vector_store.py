@@ -10,7 +10,6 @@ from neo4j import GraphDatabase
 
 from app.retrieval.embedding_utils import create_embeddings
 
-
 logger = logging.getLogger(__name__)
 
 

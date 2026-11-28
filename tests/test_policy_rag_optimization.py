@@ -259,6 +259,45 @@ class PolicyRAGOptimizationTests(unittest.TestCase):
         self.assertIn("Hunter engine oil", question)
         self.assertIn("Current follow-up question: What about the filter?", question)
 
+    def test_citation_only_followup_lists_previous_sources_without_regeneration(self):
+        store = FakeVectorStore([])
+        workflow = PolicyRAGWorkflow(
+            vector_store=store,
+            chat_model=FakeModel(),
+            min_similarity_score=0.1,
+        )
+        history = [
+            {
+                "user": "When may customer data be shared?",
+                "assistant": "It may be shared with service providers [1].",
+                "citations": [
+                    {
+                        "citation_id": 1,
+                        "source_document": "Data_Privacy_Policy.docx",
+                        "section": "Customer/User Data Sharing",
+                        "page": None,
+                    }
+                ],
+            }
+        ]
+
+        result = workflow.ask(
+            "Cite the document and section for your answer", history=history
+        )
+        events = list(
+            workflow.stream(
+                "Cite the document and section for your answer", history=history
+            )
+        )
+
+        self.assertIn("Data_Privacy_Policy.docx — Customer/User Data Sharing", result["answer"])
+        self.assertNotIn("It may be shared", result["answer"])
+        self.assertEqual(events[-1]["answer"], result["answer"])
+        self.assertIsNone(store.requested_limit)
+        self.assertIsNone(
+            workflow._source_followup("Cite the privacy policy section about minors", history)
+        )
+
     def test_flattened_table_is_not_rewritten_with_fixture_specific_facts(self):
         content = (
             "Km (x 1,000) 0.5 5 10 15 20 25 30 35 40 45 50\n"

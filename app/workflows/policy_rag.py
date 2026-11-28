@@ -32,7 +32,7 @@ class PolicyRAGState(TypedDict, total=False):
     citations: list[Evidence]
     filters: dict[str, str | None]
     context_chars: int
-    history: list[dict[str, str]]
+    history: list[dict[str, Any]]
     retrieval_question: str
     sensitive_access_denied: bool
     chart: dict[str, Any]
@@ -65,9 +65,12 @@ class PolicyRAGWorkflow:
         question: str,
         limit: int = 5,
         filters: dict[str, str | None] | None = None,
-        history: list[dict[str, str]] | None = None,
+        history: list[dict[str, Any]] | None = None,
     ) -> PolicyRAGState:
         """Run retrieval, evidence validation, and grounded answer generation."""
+        source_reply = self._source_followup(question, history or [])
+        if source_reply is not None:
+            return source_reply
         return self.graph.invoke(
             {
                 "question": question,
@@ -425,10 +428,23 @@ class PolicyRAGWorkflow:
         question: str,
         limit: int = 5,
         filters: dict[str, str | None] | None = None,
-        history: list[dict[str, str]] | None = None,
+        history: list[dict[str, Any]] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream answer tokens and report measured retrieval/TTFT latency."""
         started = monotonic()
+        source_reply = self._source_followup(question, history or [])
+        if source_reply is not None:
+            now = monotonic()
+            yield {"type": "token", "content": source_reply["answer"]}
+            yield {
+                "type": "done",
+                **source_reply,
+                "metrics": self._latency_metrics(
+                    started, now, now, now,
+                    {"evidence": source_reply["citations"]},
+                ),
+            }
+            return
         state: PolicyRAGState = {
             "question": question,
             "limit": limit,
@@ -564,6 +580,40 @@ class PolicyRAGWorkflow:
                 started, retrieval_finished, first_token_at, completed, state
             ),
         }
+
+    @staticmethod
+    def _source_followup(
+        question: str, history: list[dict[str, Any]]
+    ) -> PolicyRAGState | None:
+        """Answer a request for earlier citations without regenerating the answer."""
+        if not history:
+            return None
+        citation_request = re.fullmatch(
+            r"(?:please\s+)?(?:cite|show|list|provide)(?:\s+me)?\s+"
+            r"(?:the\s+)?(?:documents?|sources?|citations?)"
+            r"(?:\s+and\s+sections?)?"
+            r"(?:\s+for\s+(?:your|the|that|previous|last)\s+answer)?[.!?]*",
+            question.strip(),
+            re.I,
+        )
+        if not citation_request:
+            return None
+        citations = history[-1].get("citations") or []
+        if not citations:
+            return {
+                "answer": (
+                    "I don't have the source labels saved for that earlier answer. "
+                    "Please ask the original question again to get cited sources."
+                ),
+                "citations": [],
+            }
+        lines = ["Sources for the previous answer:"]
+        for item in citations:
+            lines.append(
+                f"- {item['source_document']} — {item['section']} "
+                f"[{item['citation_id']}]"
+            )
+        return {"answer": "\n".join(lines), "citations": citations}
 
     @staticmethod
     def _looks_like_evidence_dump(answer: str) -> bool:
