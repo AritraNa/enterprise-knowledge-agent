@@ -22,7 +22,12 @@ from fastapi import (
 )
 from pydantic import BaseModel, Field
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 from openai import APIConnectionError, APITimeoutError
 from starlette.concurrency import run_in_threadpool
 
@@ -499,6 +504,21 @@ def list_policy_uploads() -> list[UploadedFile]:
 @app.get("/v1/employees/uploads", response_model=list[UploadedFile])
 def list_employee_uploads() -> list[UploadedFile]:
     return _list_uploads(EMPLOYEE_UPLOAD_DIR, {".xlsx"})
+
+
+@app.get("/v1/{collection}/uploads/{upload_id}/download")
+def download_upload(
+    collection: Literal["policies", "employees"], upload_id: str
+) -> FileResponse:
+    if collection == "policies":
+        stored_path = _find_policy_upload(upload_id)
+    else:
+        stored_path = _find_upload(EMPLOYEE_UPLOAD_DIR, {".xlsx"}, upload_id)
+    if stored_path is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Uploaded file not found."
+        )
+    return FileResponse(stored_path, filename=stored_path.name)
 
 
 @app.delete("/v1/policies/uploads/{upload_id}", response_model=DeletePolicyResponse)

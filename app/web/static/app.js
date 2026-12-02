@@ -933,6 +933,15 @@ async function loadUploadedFiles() {
       metadata.className = "uploaded-file-meta";
       metadata.append(name, id);
       item.append(metadata);
+      const actions = document.createElement("div");
+      actions.className = "uploaded-file-actions";
+      const downloadLink = document.createElement("a");
+      downloadLink.className = "download-upload";
+      downloadLink.href = `/v1/${collection}/uploads/${encodeURIComponent(upload.upload_id)}/download`;
+      downloadLink.setAttribute("download", upload.display_name);
+      downloadLink.textContent = "Download";
+      downloadLink.setAttribute("aria-label", `Download ${upload.display_name}`);
+      actions.append(downloadLink);
       if (collection === "policies") {
         const deleteButton = document.createElement("button");
         deleteButton.type = "button";
@@ -959,8 +968,9 @@ async function loadUploadedFiles() {
             window.alert(error.message || "Unable to delete this policy.");
           }
         });
-        item.append(deleteButton);
+        actions.append(deleteButton);
       }
+      item.append(actions);
       list.append(item);
     });
     empty.hidden = uploads.length > 0;
