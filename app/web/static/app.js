@@ -1089,10 +1089,10 @@ if (page === "operation") {
   addQuerySuggestions(form);
   loadUploadedFiles();
   form.addEventListener("keydown", (event) => {
-    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-      event.preventDefault();
-      form.requestSubmit();
-    }
+    if (event.key !== "Enter" || !(event.target instanceof HTMLTextAreaElement)) return;
+    if (event.shiftKey) return;
+    event.preventDefault();
+    form.requestSubmit();
   });
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
