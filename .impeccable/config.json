@@ -69,6 +69,15 @@
         "value": "inter",
         "createdAt": "2026-10-09T04:53:49.102Z",
         "reason": "user confirmed: requested reverting to and keeping the earlier Inter font"
+      },
+      {
+        "rule": "flat-type-hierarchy",
+        "value": "*",
+        "files": [
+          "app/web/static/policies-ask.html"
+        ],
+        "createdAt": "2026-12-02T19:33:23.448Z",
+        "reason": "Agent: detector could not resolve the linked stylesheet; styles.css sets the chat heading to 2-3.25rem against 1rem body text"
       }
     ]
   }

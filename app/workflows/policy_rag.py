@@ -154,8 +154,8 @@ class PolicyRAGWorkflow:
 
     @staticmethod
     def _contextualized_question(question: str, history: list[dict[str, str]]) -> str:
-        """Make short follow-ups retrievable without rewriting the user message."""
-        if not history:
+        """Use prior turns for referential follow-ups, not independent questions."""
+        if not history or not PolicyRAGWorkflow._needs_history_context(question):
             return question
         recent = history[-2:]
         context = "\n".join(
@@ -164,6 +164,21 @@ class PolicyRAGWorkflow:
             for turn in recent
         )
         return f"{context}\nCurrent follow-up question: {question}"
+
+    @staticmethod
+    def _needs_history_context(question: str) -> bool:
+        """Recognize common follow-up wording that depends on earlier turns."""
+        normalized = question.casefold().strip()
+        return bool(
+            re.search(
+                r"\b(?:it|its|they|them|their|this|that|these|those|there|"
+                r"same|also|instead|too|either|former|latter)\b|"
+                r"\b(?:what|how)\s+about\b|"
+                r"\b(?:and|but)\s+(?:what|how|when|where|why)\b|"
+                r"\b(?:tell|show|explain)\s+me\s+more\b",
+                normalized,
+            )
+        )
 
     @staticmethod
     def _retrieval_queries(question: str) -> list[str]:

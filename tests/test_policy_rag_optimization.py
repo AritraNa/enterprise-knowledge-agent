@@ -9,9 +9,11 @@ class FakeVectorStore:
     def __init__(self, results):
         self.results = results
         self.requested_limit = None
+        self.queries = []
 
     def search_with_scores(self, query, limit=5, filters=None):
         self.requested_limit = limit
+        self.queries.append(query)
         return self.results[:limit]
 
 
@@ -258,6 +260,44 @@ class PolicyRAGOptimizationTests(unittest.TestCase):
 
         self.assertIn("Hunter engine oil", question)
         self.assertIn("Current follow-up question: What about the filter?", question)
+
+    def test_standalone_question_retrieval_ignores_previous_topic(self):
+        history = [
+            {
+                "user": "When should I change my Hunter engine oil?",
+                "assistant": "Replace it at the maintenance intervals [1].",
+            }
+        ]
+
+        question = PolicyRAGWorkflow._contextualized_question(
+            "What is the appeal process?", history
+        )
+
+        self.assertEqual(question, "What is the appeal process?")
+
+    def test_ask_and_stream_use_context_only_for_referential_followups(self):
+        history = [
+            {
+                "user": "When should I change my Hunter engine oil?",
+                "assistant": "Replace it at the maintenance intervals [1].",
+            }
+        ]
+        for run in (
+            lambda workflow: workflow.ask("What is the appeal process?", history=history),
+            lambda workflow: list(
+                workflow.stream("What about the filter?", history=history)
+            ),
+        ):
+            store = FakeVectorStore([])
+            workflow = PolicyRAGWorkflow(vector_store=store, chat_model=FakeModel())
+            run(workflow)
+
+            self.assertTrue(store.queries)
+            query = store.queries[0]
+            if "appeal process" in query:
+                self.assertNotIn("Hunter engine oil", query)
+            else:
+                self.assertIn("Hunter engine oil", query)
 
     def test_citation_only_followup_lists_previous_sources_without_regeneration(self):
         store = FakeVectorStore([])

@@ -22,7 +22,7 @@ from fastapi import (
 )
 from pydantic import BaseModel, Field
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from openai import APIConnectionError, APITimeoutError
 from starlette.concurrency import run_in_threadpool
 
@@ -65,6 +65,12 @@ app = FastAPI(
     version="0.1.0",
     description="Upload, search, and ask questions over enterprise policy and employee data.",
 )
+
+@app.get("/ui/", include_in_schema=False)
+def knowledge_agent_home() -> RedirectResponse:
+    """Open the main Knowledge Agent directly in policy chat."""
+    return RedirectResponse(url="/ui/policies-ask.html", status_code=307)
+
 
 app.mount("/ui", StaticFiles(directory="app/web/static", html=True), name="ui")
 

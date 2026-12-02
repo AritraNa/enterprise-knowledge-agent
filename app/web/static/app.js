@@ -31,11 +31,11 @@ function setupSidebar() {
   if (!nav) return;
   const isHome = page === "home";
   const isCompliance = document.body.dataset.agent === "compliance";
+  const isPolicyChat = !isCompliance && collection === "policies" && operation === "ask";
   const isComparison = page === "comparison";
-  const isObservability = page === "observability";
   const isIngest = operation === "upload";
   nav.setAttribute("aria-label", "Primary navigation");
-  nav.innerHTML = `<a class="${isHome ? "active" : ""}" href="/ui/">Knowledge Agent</a><a class="${isCompliance ? "active" : ""}" href="/ui/compliance.html">Compliance Agent</a><a class="${isComparison ? "active" : ""}" href="/ui/policies-compare.html">Compare policies</a><a class="${isObservability ? "active" : ""}" href="/ui/observability.html">Observability</a><details class="nav-group"${isIngest ? " open" : ""}><summary>Ingest Docs</summary><div><a class="${collection === "policies" && isIngest ? "active" : ""}" href="/ui/policies-upload.html">Knowledge documents</a><a class="${collection === "employees" && isIngest ? "active" : ""}" href="/ui/employees-upload.html">Employee Data</a></div></details>`;
+  nav.innerHTML = `<a class="${(isHome || isPolicyChat) && !isCompliance ? "active" : ""}" href="/ui/policies-ask.html">Knowledge Agent</a><a class="${isCompliance ? "active" : ""}" href="/ui/compliance.html">Compliance Agent</a><a class="${isComparison ? "active" : ""}" href="/ui/policies-compare.html">Compare policies</a><details class="nav-group"${isIngest ? " open" : ""}><summary>Ingest Docs</summary><div><a class="${collection === "policies" && isIngest ? "active" : ""}" href="/ui/policies-upload.html">Knowledge documents</a><a class="${collection === "employees" && isIngest ? "active" : ""}" href="/ui/employees-upload.html">Employee Data</a></div></details>`;
   const ingestMenu = nav.querySelector(".nav-group");
   ingestMenu.addEventListener("pointerenter", () => { ingestMenu.open = true; });
   ingestMenu.addEventListener("pointerleave", () => { ingestMenu.open = false; });
@@ -77,6 +77,15 @@ function appendChatMessage(content, sender = "assistant", type = "evidence", aut
     });
   }
   return message;
+}
+
+function keepChatMessageInView(message) {
+  if (!message) return;
+  const composer = document.querySelector(".chat-composer");
+  const visibleBottom = window.innerHeight - (composer?.getBoundingClientRect().height || 0);
+  if (message.getBoundingClientRect().bottom > visibleBottom - 12) {
+    message.scrollIntoView({ behavior: "auto", block: "end" });
+  }
 }
 
 function renderComplianceRequest(documentName, instructions) {
@@ -264,9 +273,15 @@ function setupChatRoom() {
   main.classList.add("chat-page");
   const chatHeader = document.createElement("div");
   chatHeader.className = "chat-room-header";
+  const headerCopy = document.createElement("div");
+  headerCopy.className = "chat-header-copy";
+  const headerCopyContent = document.createElement("div");
+  headerCopyContent.className = "chat-header-copy-content";
   [main.querySelector(".breadcrumbs"), main.querySelector("h1"), main.querySelector(".lead")]
     .filter(Boolean)
-    .forEach((element) => chatHeader.append(element));
+    .forEach((element) => headerCopyContent.append(element));
+  headerCopy.append(headerCopyContent);
+  chatHeader.append(headerCopy);
   if (hasChatSession) {
     const sessionActions = document.createElement("div");
     sessionActions.className = "chat-session-actions";
@@ -433,7 +448,8 @@ function renderInlineCitations(container, text, citations = []) {
   const content = document.createDocumentFragment();
   let lastIndex = 0;
   let bold = null;
-  for (const match of text.matchAll(/\*\*|\[(\d+)\]/g)) {
+  const markerPattern = /\*\*|\[(\d+)\]|\[\s*pages?\s+((?:\d+\s*,\s*)*(?:pages?\s*)?\d+(?:\s+and\s+(?:pages?\s*)?\d+)?)\s*\]/gi;
+  for (const match of text.matchAll(markerPattern)) {
     const parent = bold || content;
     parent.append(document.createTextNode(text.slice(lastIndex, match.index)));
     if (match[0] === "**") {
@@ -445,7 +461,7 @@ function renderInlineCitations(container, text, citations = []) {
       } else {
         parent.append(document.createTextNode("**"));
       }
-    } else {
+    } else if (match[1]) {
       const source = sources.get(Number(match[1]));
       const badge = document.createElement("sup");
       badge.className = "inline-citation";
@@ -453,10 +469,81 @@ function renderInlineCitations(container, text, citations = []) {
       badge.setAttribute("aria-label", `Citation ${match[1]}`);
       if (source) badge.title = displaySource(source);
       parent.append(badge);
+    } else {
+      const pages = match[2].match(/\d+/g) || [];
+      pages.forEach((page) => {
+        const badge = document.createElement("span");
+        badge.className = "inline-citation inline-page-reference";
+        badge.textContent = `Page ${page}`;
+        badge.setAttribute("aria-label", `Page ${page}`);
+        parent.append(badge);
+      });
     }
     lastIndex = match.index + match[0].length;
   }
   (bold || content).append(document.createTextNode(text.slice(lastIndex)));
+  container.replaceChildren(content);
+}
+
+function renderAnswerContent(container, text, citations = []) {
+  const lines = text.split("\n");
+  const content = document.createDocumentFragment();
+  const separator = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+  const cells = (line) => line.trim().replace(/^\|/, "").replace(/\|$/, "")
+    .split("|").map((cell) => cell.trim());
+  let paragraph = [];
+  const flushParagraph = () => {
+    if (!paragraph.length) return;
+    const block = document.createElement("p");
+    block.className = "answer-paragraph";
+    renderInlineCitations(block, paragraph.join("\n"), citations);
+    content.append(block);
+    paragraph = [];
+  };
+
+  for (let index = 0; index < lines.length;) {
+    if (index + 1 < lines.length && lines[index].includes("|") && separator.test(lines[index + 1])) {
+      flushParagraph();
+      const headers = cells(lines[index]);
+      const table = document.createElement("table");
+      table.className = "answer-table";
+      const thead = document.createElement("thead");
+      const headerRow = document.createElement("tr");
+      headers.forEach((value) => {
+        const cell = document.createElement("th");
+        cell.scope = "col";
+        renderInlineCitations(cell, value, citations);
+        headerRow.append(cell);
+      });
+      thead.append(headerRow);
+      table.append(thead);
+      const tbody = document.createElement("tbody");
+      index += 2;
+      while (index < lines.length && lines[index].includes("|")) {
+        const values = cells(lines[index]);
+        const row = document.createElement("tr");
+        headers.forEach((_, column) => {
+          const cell = document.createElement("td");
+          renderInlineCitations(cell, values[column] || "", citations);
+          row.append(cell);
+        });
+        tbody.append(row);
+        index += 1;
+      }
+      table.append(tbody);
+      const scrollRegion = document.createElement("div");
+      scrollRegion.className = "answer-table-scroll";
+      scrollRegion.setAttribute("role", "region");
+      scrollRegion.setAttribute("aria-label", "Answer table");
+      scrollRegion.setAttribute("tabindex", "0");
+      scrollRegion.append(table);
+      content.append(scrollRegion);
+      continue;
+    }
+    paragraph.push(lines[index]);
+    index += 1;
+  }
+  flushParagraph();
   container.replaceChildren(content);
 }
 
@@ -512,7 +599,7 @@ function renderAnswer(data) {
     : "";
   const answer = document.createElement("div");
   answer.className = "answer";
-  renderInlineCitations(answer, primaryAnswer, data.citations);
+  renderAnswerContent(answer, primaryAnswer, data.citations);
   wrapper.append(answer);
   if (hasBarChart) {
     const chart = document.createElement("section");
@@ -542,7 +629,7 @@ function renderAnswer(data) {
     const details = document.createElement("section");
     details.className = "answer answer-details";
     details.setAttribute("aria-label", "Additional oil details");
-    renderInlineCitations(details, additionalDetails, data.citations);
+    renderAnswerContent(details, additionalDetails, data.citations);
     wrapper.append(details);
   }
   if (data.citations?.length) wrapper.append(renderSourcePills(data.citations));
@@ -572,7 +659,10 @@ function createAnswerAnimator(answer) {
   const segmenter = typeof Intl.Segmenter === "function"
     ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
     : null;
-  const paint = (text) => renderInlineCitations(answer, text.replace(/\[\d*$/, ""));
+  const paint = (text) => {
+    renderInlineCitations(answer, text.replace(/\[\d*$/, ""));
+    keepChatMessageInView(answer.closest(".chat-message"));
+  };
 
   const drawNextLetters = () => {
     animationFrame = null;
@@ -683,7 +773,6 @@ async function renderStreamingAnswer(response, activity) {
         streamedAnswer += event.content;
         updateVisibleStream();
         activity.remove();
-        message?.scrollIntoView({ behavior: "smooth", block: "end" });
       } else if (event.type === "done") {
         finalEvent = event;
       }
@@ -702,13 +791,14 @@ async function renderStreamingAnswer(response, activity) {
   }
   await animator.finish(finalEvent.answer);
   wrapper.replaceChildren(...renderAnswer(finalEvent).childNodes);
+  keepChatMessageInView(message);
 }
 
 function renderComplianceReview(data) {
   const wrapper = document.createElement("div");
   const assessment = document.createElement("div");
   assessment.className = "answer";
-  renderInlineCitations(assessment, data.assessment, data.citations);
+  renderAnswerContent(assessment, data.assessment, data.citations);
   wrapper.append(assessment);
   if (data.citations.length) wrapper.append(renderSourcePills(data.citations));
   return wrapper;
@@ -917,7 +1007,7 @@ async function loadEmployeeAnalytics(hrApiKey = "") {
     if (hrApiKey && salaryChart && salaryStatus) {
       if (!data.salary_authorized) {
         salaryChart.hidden = true;
-        salaryStatus.textContent = "The HR API key was not accepted.";
+        salaryStatus.textContent = "The HR PassCode was not accepted.";
       } else {
         renderBarChart(
           salaryChart,
@@ -947,7 +1037,7 @@ function setupEmployeeAnalytics() {
     const key = input.value.trim();
     const status = document.querySelector("[data-salary-chart-status]");
     if (!key) {
-      status.textContent = "Enter an authorized HR API key first.";
+      status.textContent = "Enter an authorized HR PassCode first.";
       input.focus();
       return;
     }
@@ -1055,7 +1145,8 @@ if (page === "operation") {
         showResult(rendered, "evidence");
         activity.remove();
         await createAnswerAnimator(answer).finish(answerText);
-        renderInlineCitations(answer, answerText, data.citations);
+        renderAnswerContent(answer, answerText, data.citations);
+        keepChatMessageInView(answer.closest(".chat-message"));
         if (document.body.dataset.agent === "compliance") {
           complianceDocumentName = data.document_name;
           clearFileInput();
