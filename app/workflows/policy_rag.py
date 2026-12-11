@@ -515,12 +515,7 @@ class PolicyRAGWorkflow:
             return
 
         answer_parts: list[str] = []
-        visible_answer = ""
         first_token_at: float | None = None
-        chart_requested = self._chart_requested(question)
-        valid_citation_ids = {
-            item["citation_id"] for item in state["evidence"]
-        }
         for chunk in self._model(streaming=True).stream(
             self._messages(question, state["evidence"], state.get("history", []))
         ):
@@ -528,34 +523,9 @@ class PolicyRAGWorkflow:
             if not content:
                 continue
             answer_parts.append(content)
-            if chart_requested:
-                continue
-            raw_answer = "".join(answer_parts).lstrip()
-            if (
-                re.match(r"^\[\d+\]", raw_answer)
-                or self._looks_like_evidence_dump(raw_answer)
-            ):
-                continue
-            for match in re.finditer(r"(?:\[\d+\])+(?:[.!?])?(?=\s|$)", raw_answer):
-                candidate = raw_answer[: match.end()]
-                if self._looks_like_evidence_dump(candidate):
-                    continue
-                cited_ids = {
-                    int(value) for value in self._citation_pattern.findall(candidate)
-                }
-                if (
-                    not cited_ids <= valid_citation_ids
-                    or self._attach_missing_citations(candidate, state["evidence"])
-                    != candidate
-                ):
-                    continue
-                if not candidate.startswith(visible_answer):
-                    continue
-                if suffix := candidate[len(visible_answer) :]:
-                    if first_token_at is None:
-                        first_token_at = monotonic()
-                    yield {"type": "token", "content": suffix}
-                    visible_answer = candidate
+            if first_token_at is None:
+                first_token_at = monotonic()
+            yield {"type": "token", "content": content}
 
         answer = "".join(answer_parts).strip()
         answer = self._retry_evidence_dump(
@@ -579,11 +549,6 @@ class PolicyRAGWorkflow:
                 grounded_chart["title"], question, state["evidence"], answer
             )
         completed = monotonic()
-        if not visible_answer or answer.startswith(visible_answer):
-            if suffix := answer[len(visible_answer) :]:
-                if first_token_at is None:
-                    first_token_at = completed
-                yield {"type": "token", "content": suffix}
         if first_token_at is None:
             first_token_at = completed
         yield {

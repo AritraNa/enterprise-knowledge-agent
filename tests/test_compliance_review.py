@@ -1,3 +1,4 @@
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -33,6 +34,103 @@ class _VectorStore:
 
 
 class ComplianceReviewTests(unittest.TestCase):
+    def test_workflow_streams_before_final_citations(self):
+        def chunks(_messages):
+            yield SimpleNamespace(content="The gap [1]", response_metadata={})
+            yield SimpleNamespace(content=" needs review.", response_metadata={"finish_reason": "stop"})
+
+        model = SimpleNamespace(stream=Mock(side_effect=chunks))
+        workflow = ComplianceReviewWorkflow(vector_store=_VectorStore(), chat_model=model)
+        events = workflow.stream(
+            "proposal.pdf", [_document("Proposed security process", "Proposal")]
+        )
+
+        self.assertEqual(next(events), {"type": "token", "content": "The gap [1]"})
+        self.assertEqual(next(events), {"type": "token", "content": " needs review."})
+        done = next(events)
+        self.assertEqual(done["type"], "done")
+        self.assertEqual(done["assessment"], "The gap [1] needs review.")
+        self.assertEqual([item["citation_id"] for item in done["citations"]], [1])
+
+    def test_workflow_stream_rejects_truncated_assessment(self):
+        model = SimpleNamespace(stream=Mock(return_value=iter([
+            SimpleNamespace(content="Partial answer", response_metadata={"finish_reason": "length"})
+        ])))
+        workflow = ComplianceReviewWorkflow(vector_store=_VectorStore(), chat_model=model)
+        events = workflow.stream("proposal.pdf", [_document("Proposed process", "Proposal")])
+
+        self.assertEqual(next(events)["type"], "token")
+        with self.assertRaises(IncompleteComplianceResponseError):
+            next(events)
+
+    def test_stream_endpoint_retains_session_document_and_persists_final_turn(self):
+        def stream(*_args):
+            yield {"type": "token", "content": "Finding [1]"}
+            yield {"type": "done", "assessment": "Finding [1]", "citations": [{
+                "citation_id": 1, "source_document": "policy.pdf",
+                "section": "Security", "page": 1,
+            }]}
+
+        workflow = SimpleNamespace(stream=Mock(side_effect=stream))
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            sessions = ChatSessionStore(db_path=root / "state.db")
+            with (
+                patch.dict("os.environ", {"LOCAL_DEMO_MODE": "true"}),
+                patch.object(server, "_chat_sessions", sessions),
+                patch.object(server, "_compliance_workflow", workflow),
+                patch.object(server, "COMPLIANCE_UPLOAD_DIR", root / "uploads"),
+                patch.object(server.KnowledgeDocumentImporter, "load", return_value=[
+                    _document("review text", "Proposal")
+                ]),
+                patch.object(server, "_metrics", SimpleNamespace(record=Mock())),
+            ):
+                client = TestClient(server.app)
+                response = client.post(
+                    "/v1/compliance/review/stream",
+                    data={"session_id": "session-one", "instructions": "Review it"},
+                    files={"file": ("proposal.pdf", b"proposal", "application/pdf")},
+                )
+                events = [json.loads(line) for line in response.text.splitlines()]
+                restored = client.get("/v1/chat/sessions/compliance/session-one")
+                retained = list((root / "uploads").iterdir())
+                sessions.clear("compliance", "session-one")
+            sessions.close()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["content-type"], "application/x-ndjson")
+        self.assertEqual([event["type"] for event in events], ["token", "done"])
+        self.assertEqual(events[1]["assessment"], "Finding [1]")
+        self.assertEqual(events[1]["citations"][0]["section"], "Security")
+        self.assertEqual(len(restored.json()["turns"]), 1)
+        self.assertEqual(len(retained), 1)
+
+    def test_stream_endpoint_sends_error_after_partial_text_and_removes_ephemeral_upload(self):
+        def stream(*_args):
+            yield {"type": "token", "content": "Partial"}
+            raise IncompleteComplianceResponseError()
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch.dict("os.environ", {"LOCAL_DEMO_MODE": "true"}),
+                patch.object(server, "_compliance_workflow", SimpleNamespace(stream=stream)),
+                patch.object(server, "COMPLIANCE_UPLOAD_DIR", root / "uploads"),
+                patch.object(server.KnowledgeDocumentImporter, "load", return_value=[
+                    _document("review text", "Proposal")
+                ]),
+                patch.object(server, "_metrics", SimpleNamespace(record=Mock())),
+            ):
+                response = TestClient(server.app).post(
+                    "/v1/compliance/review/stream",
+                    files={"file": ("proposal.pdf", b"proposal", "application/pdf")},
+                )
+                remaining = list((root / "uploads").iterdir())
+
+        events = [json.loads(line) for line in response.text.splitlines()]
+        self.assertEqual([event["type"] for event in events], ["token", "error"])
+        self.assertEqual(remaining, [])
+
     def test_compliance_session_reuses_upload_and_restores_chat(self):
         workflow = SimpleNamespace(review=Mock(return_value={
             "assessment": "The document has an oversize event.", "citations": []

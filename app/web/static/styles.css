@@ -153,6 +153,11 @@ label span { color: var(--muted); font-weight: 500; }
 .answer { font-size: 1rem; white-space: pre-wrap; }
 .answer-paragraph { margin: 0 0 12px; }
 .answer-paragraph:last-child { margin-bottom: 0; }
+.answer-heading { margin: 18px 0 7px; color: #303f73; font-size: 1em; font-weight: 750; line-height: 1.35; }
+.answer-heading:first-child { margin-top: 0; }
+.answer-list { margin: 0 0 12px; padding-left: 1.4em; }
+.answer-list li { padding-left: .15em; }
+.answer-list li + li { margin-top: 5px; }
 .answer-table-scroll { max-width: 100%; margin: 14px 0; overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; background: #fff; }
 .answer-table-scroll:focus-visible { outline: 3px solid rgba(89, 105, 201, .35); outline-offset: 2px; }
 .answer-table { width: 100%; border-collapse: collapse; font-size: .91em; line-height: 1.5; white-space: normal; }

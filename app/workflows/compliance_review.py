@@ -1,7 +1,7 @@
 import os
 import re
-from collections.abc import Iterable
-from typing import TypedDict
+from collections.abc import Iterable, Iterator
+from typing import Any, TypedDict
 
 from langchain_core.documents import Document
 from langchain_openai import ChatOpenAI
@@ -44,12 +44,51 @@ class ComplianceReviewWorkflow:
         document_name: str,
         candidate_chunks: list[Document],
         instructions: str = "",
-    ) -> dict:
+    ) -> dict[str, Any]:
+        early_assessment, messages, evidence = self._prepare_review(
+            document_name, candidate_chunks, instructions
+        )
+        if early_assessment is not None:
+            return {"assessment": early_assessment, "citations": []}
+        assessment = self._assessment_text(self._model().invoke(messages))
+        return self._assessment_result(assessment, evidence)
+
+    def stream(
+        self,
+        document_name: str,
+        candidate_chunks: list[Document],
+        instructions: str = "",
+    ) -> Iterator[dict[str, Any]]:
+        """Emit provisional model text, then the completed assessment and citations."""
+        early_assessment, messages, evidence = self._prepare_review(
+            document_name, candidate_chunks, instructions
+        )
+        if early_assessment is not None:
+            yield {"type": "token", "content": early_assessment}
+            yield {"type": "done", "assessment": early_assessment, "citations": []}
+            return
+
+        parts: list[str] = []
+        finish_reason: str | None = None
+        for chunk in self._model().stream(messages):
+            metadata = getattr(chunk, "response_metadata", {}) or {}
+            finish_reason = metadata.get("finish_reason") or finish_reason
+            content = self._chunk_text(getattr(chunk, "content", ""))
+            if content:
+                parts.append(content)
+                yield {"type": "token", "content": content}
+
+        assessment = self._validate_assessment("".join(parts).strip(), finish_reason)
+        yield {"type": "done", **self._assessment_result(assessment, evidence)}
+
+    def _prepare_review(
+        self,
+        document_name: str,
+        candidate_chunks: list[Document],
+        instructions: str,
+    ) -> tuple[str | None, list[tuple[str, str]], list[ComplianceEvidence]]:
         if not candidate_chunks:
-            return {
-                "assessment": "I could not extract reviewable text from the uploaded document.",
-                "citations": [],
-            }
+            return "I could not extract reviewable text from the uploaded document.", [], []
 
         # A document question needs the document's actual rows. Comparing a
         # handful of sampled rows with unrelated policies can hide the answer.
@@ -58,25 +97,43 @@ class ComplianceReviewWorkflow:
             instructions,
             re.IGNORECASE,
         ):
-            return self._answer_document_question(
+            return None, self._document_question_messages(
                 document_name, candidate_chunks, instructions
-            )
+            ), []
 
         sampled_chunks = self._sample_chunks(candidate_chunks, focus=instructions)
         evidence = self._retrieve_policy_evidence(sampled_chunks)
         if not evidence:
-            return {
-                "assessment": (
-                    "I could not find relevant indexed policy evidence to compare with "
-                    f"{document_name}. Upload the governing policies first, then try again."
-                ),
-                "citations": [],
-            }
+            return (
+                "I could not find relevant indexed policy evidence to compare with "
+                f"{document_name}. Upload the governing policies first, then try again."
+            ), [], []
+        return None, self._comparison_messages(
+            document_name, sampled_chunks, instructions, evidence
+        ), evidence
 
-        response = self._model().invoke(
-            [
-                (
-                    "system",
+    @staticmethod
+    def _assessment_result(
+        assessment: str, evidence: list[ComplianceEvidence]
+    ) -> dict[str, Any]:
+        cited_ids = {int(value) for value in re.findall(r"\[(\d+)\]", assessment)}
+        return {
+            "assessment": assessment,
+            "citations": [
+                item for item in evidence if item["citation_id"] in cited_ids
+            ],
+        }
+
+    def _comparison_messages(
+        self,
+        document_name: str,
+        sampled_chunks: list[Document],
+        instructions: str,
+        evidence: list[ComplianceEvidence],
+    ) -> list[tuple[str, str]]:
+        return [
+            (
+                "system",
                     """You are a compliance reviewer. Each comparison packet begins with
 an excerpt from the uploaded document, followed by relevant indexed policy
 evidence. Assess whether the uploaded document conforms to that evidence.
@@ -92,36 +149,27 @@ then explain how that relates to the policy. Do not invent requirements or
 claim that a document is legally compliant. Every assertion about a policy
 must cite one or more evidence numbers such as [1]. If the evidence cannot
 support a conclusion, explicitly say that it needs human review.""",
-                ),
-                (
-                    "human",
-                    f"Uploaded document: {document_name}\n"
-                    f"Review focus: {instructions or 'General policy compliance'}\n\n"
-                    "Comparison packets:\n"
-                    f"{self._format_comparison_packets(sampled_chunks, evidence)}",
-                ),
-            ]
-        )
-        assessment = self._assessment_text(response)
-        cited_ids = {int(value) for value in re.findall(r"\[(\d+)\]", assessment)}
-        return {
-            "assessment": assessment,
-            "citations": [
-                item for item in evidence if item["citation_id"] in cited_ids
-            ],
-        }
+            ),
+            (
+                "human",
+                f"Uploaded document: {document_name}\n"
+                f"Review focus: {instructions or 'General policy compliance'}\n\n"
+                "Comparison packets:\n"
+                f"{self._format_comparison_packets(sampled_chunks, evidence)}",
+            ),
+        ]
 
-    def _answer_document_question(
+    def _document_question_messages(
         self,
         document_name: str,
         candidate_chunks: list[Document],
         instructions: str,
-    ) -> dict:
+    ) -> list[tuple[str, str]]:
         table_rows = self._format_pdf_table_rows(candidate_chunks)
         excerpts = self._format_uploaded_excerpts(
             candidate_chunks, instructions, max_chars=6_000 if table_rows else 18_000
         )
-        response = self._model().invoke([
+        return [
             (
                 "system",
                 "Answer each question directly using only the uploaded document. "
@@ -141,13 +189,16 @@ support a conclusion, explicitly say that it needs human review.""",
                 f"Normalized table rows:\n{table_rows or 'None extracted'}\n\n"
                 f"Uploaded excerpts:\n{excerpts}",
             ),
-        ])
-        return {"assessment": self._assessment_text(response), "citations": []}
+        ]
 
     @staticmethod
     def _assessment_text(response: object) -> str:
         assessment = str(getattr(response, "content", "") or "").strip()
         finish_reason = getattr(response, "response_metadata", {}).get("finish_reason")
+        return ComplianceReviewWorkflow._validate_assessment(assessment, finish_reason)
+
+    @staticmethod
+    def _validate_assessment(assessment: str, finish_reason: str | None) -> str:
         if not assessment:
             if finish_reason == "length":
                 raise EmptyComplianceResponseError(
@@ -160,6 +211,17 @@ support a conclusion, explicitly say that it needs human review.""",
                 "The compliance model stopped before completing its answer."
             )
         return assessment
+
+    @staticmethod
+    def _chunk_text(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "".join(
+                str(part.get("text", "")) if isinstance(part, dict) else str(part)
+                for part in content
+            )
+        return str(content or "")
 
     @classmethod
     def _format_uploaded_excerpts(

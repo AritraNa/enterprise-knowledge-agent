@@ -476,7 +476,7 @@ function displaySource(citation) {
   return section ? `${documentName} · ${section}` : documentName;
 }
 
-function renderInlineCitations(container, text, citations = []) {
+function renderInlineCitations(container, text, citations = [], streaming = false) {
   const sources = new Map(citations.map((citation) => [citation.citation_id, citation]));
   const content = document.createDocumentFragment();
   let lastIndex = 0;
@@ -488,7 +488,7 @@ function renderInlineCitations(container, text, citations = []) {
     if (match[0] === "**") {
       if (bold) {
         bold = null;
-      } else if (text.indexOf("**", match.index + 2) !== -1) {
+      } else if (streaming || text.indexOf("**", match.index + 2) !== -1) {
         bold = document.createElement("strong");
         content.append(bold);
       } else {
@@ -518,25 +518,34 @@ function renderInlineCitations(container, text, citations = []) {
   container.replaceChildren(content);
 }
 
-function renderAnswerContent(container, text, citations = []) {
+function renderAnswerContent(container, text, citations = [], streaming = false) {
   const lines = text.split("\n");
   const content = document.createDocumentFragment();
   const separator = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
   const cells = (line) => line.trim().replace(/^\|/, "").replace(/\|$/, "")
     .split("|").map((cell) => cell.trim());
   let paragraph = [];
+  let list = null;
   const flushParagraph = () => {
     if (!paragraph.length) return;
     const block = document.createElement("p");
     block.className = "answer-paragraph";
-    renderInlineCitations(block, paragraph.join("\n"), citations);
+    renderInlineCitations(block, paragraph.join("\n"), citations, streaming);
     content.append(block);
     paragraph = [];
   };
 
   for (let index = 0; index < lines.length;) {
+    const line = lines[index];
+    if (!line.trim()) {
+      flushParagraph();
+      list = null;
+      index += 1;
+      continue;
+    }
     if (index + 1 < lines.length && lines[index].includes("|") && separator.test(lines[index + 1])) {
       flushParagraph();
+      list = null;
       const headers = cells(lines[index]);
       const table = document.createElement("table");
       table.className = "answer-table";
@@ -545,7 +554,7 @@ function renderAnswerContent(container, text, citations = []) {
       headers.forEach((value) => {
         const cell = document.createElement("th");
         cell.scope = "col";
-        renderInlineCitations(cell, value, citations);
+        renderInlineCitations(cell, value, citations, streaming);
         headerRow.append(cell);
       });
       thead.append(headerRow);
@@ -557,7 +566,7 @@ function renderAnswerContent(container, text, citations = []) {
         const row = document.createElement("tr");
         headers.forEach((_, column) => {
           const cell = document.createElement("td");
-          renderInlineCitations(cell, values[column] || "", citations);
+          renderInlineCitations(cell, values[column] || "", citations, streaming);
           row.append(cell);
         });
         tbody.append(row);
@@ -573,7 +582,43 @@ function renderAnswerContent(container, text, citations = []) {
       content.append(scrollRegion);
       continue;
     }
-    paragraph.push(lines[index]);
+    const markdownHeading = line.match(/^\s{0,3}(#{1,3})\s+(.*)$/);
+    const reviewHeading = line.match(/^(Overall assessment|Matches|Gaps or conflicts|Recommended follow-up)(?::\s*(.*))?$/i);
+    if (markdownHeading || reviewHeading) {
+      flushParagraph();
+      list = null;
+      const heading = document.createElement("h3");
+      heading.className = "answer-heading";
+      renderInlineCitations(
+        heading,
+        markdownHeading ? markdownHeading[2] : reviewHeading[1],
+        citations,
+        streaming,
+      );
+      content.append(heading);
+      if (reviewHeading?.[2]) paragraph.push(reviewHeading[2]);
+      index += 1;
+      continue;
+    }
+    const bullet = line.match(/^\s*[-*]\s+(.*)$/);
+    const numbered = line.match(/^\s*(\d+)[.)]\s+(.*)$/);
+    if (bullet || numbered) {
+      flushParagraph();
+      const tag = numbered ? "ol" : "ul";
+      if (!list || list.tagName.toLowerCase() !== tag) {
+        list = document.createElement(tag);
+        list.className = "answer-list";
+        if (numbered && Number(numbered[1]) !== 1) list.start = Number(numbered[1]);
+        content.append(list);
+      }
+      const item = document.createElement("li");
+      renderInlineCitations(item, bullet ? bullet[1] : numbered[2], citations, streaming);
+      list.append(item);
+      index += 1;
+      continue;
+    }
+    list = null;
+    paragraph.push(line);
     index += 1;
   }
   flushParagraph();
@@ -666,21 +711,25 @@ function renderAnswer(data) {
     wrapper.append(details);
   }
   if (data.citations?.length) wrapper.append(renderSourcePills(data.citations));
+  wrapper.append(createCopyMessageButton(data.answer));
+  return wrapper;
+}
+
+function createCopyMessageButton(text) {
   const copy = document.createElement("button");
   copy.className = "text-button copy-button";
   copy.type = "button";
-  copy.textContent = "Copy answer";
+  copy.textContent = "Copy message";
   copy.addEventListener("click", async () => {
     try {
-      await navigator.clipboard.writeText(data.answer);
+      await navigator.clipboard.writeText(text);
       copy.textContent = "Copied";
-      window.setTimeout(() => { copy.textContent = "Copy answer"; }, 1600);
+      window.setTimeout(() => { copy.textContent = "Copy message"; }, 1600);
     } catch {
       copy.textContent = "Copy unavailable";
     }
   });
-  wrapper.append(copy);
-  return wrapper;
+  return copy;
 }
 
 function createAnswerAnimator(answer) {
@@ -762,13 +811,110 @@ function createAnswerAnimator(answer) {
   return { revealText, finish };
 }
 
-async function renderStreamingAnswer(response, activity) {
+function createStreamPacer(answer) {
+  let activeBlock = document.createElement("div");
+  answer.append(activeBlock);
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const segmenter = typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+  let graphemes = [];
+  let shown = 0;
+  let frame = null;
+  let scrollAt = 0;
+  let resolveFinish = null;
+  let visibleText = "";
+  let activeText = "";
+
+  const reset = () => {
+    activeBlock = document.createElement("div");
+    answer.replaceChildren(activeBlock);
+    visibleText = "";
+    activeText = "";
+    shown = 0;
+  };
+  const appendGrapheme = (grapheme) => {
+    visibleText += grapheme;
+    activeText += grapheme;
+    renderAnswerContent(activeBlock, activeText, [], true);
+    if (activeText.endsWith("\n\n") || (grapheme === "\n" && activeText.length > 2400)) {
+      activeBlock = document.createElement("div");
+      answer.append(activeBlock);
+      activeText = "";
+    }
+  };
+
+  const settle = () => {
+    if (resolveFinish && shown === graphemes.length) {
+      resolveFinish();
+      resolveFinish = null;
+    }
+  };
+  const revealAll = () => {
+    if (frame !== null) cancelAnimationFrame(frame);
+    frame = null;
+    shown = graphemes.length;
+    visibleText = graphemes.join("");
+    activeText = visibleText;
+    renderAnswerContent(answer, visibleText, [], true);
+    activeBlock = answer;
+    keepChatMessageInView(answer.closest(".chat-message"));
+    settle();
+  };
+  const draw = (now) => {
+    frame = null;
+    if (reducedMotion.matches || document.hidden) {
+      revealAll();
+      return;
+    }
+    if (shown < graphemes.length) {
+      appendGrapheme(graphemes[shown]);
+      shown += 1;
+      if (now - scrollAt >= 100) {
+        keepChatMessageInView(answer.closest(".chat-message"));
+        scrollAt = now;
+      }
+    }
+    if (shown < graphemes.length) frame = requestAnimationFrame(draw);
+    else settle();
+  };
+  const onVisibilityChange = () => {
+    if (document.hidden) revealAll();
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+
+  const update = (text) => {
+    if (!text.startsWith(visibleText)) reset();
+    graphemes = segmenter
+      ? Array.from(segmenter.segment(text), ({ segment }) => segment)
+      : Array.from(text);
+    if (reducedMotion.matches || document.hidden) {
+      revealAll();
+    } else if (frame === null && shown < graphemes.length) {
+      frame = requestAnimationFrame(draw);
+    }
+  };
+  const finish = () => {
+    if (shown === graphemes.length) return Promise.resolve();
+    return new Promise((resolve) => { resolveFinish = resolve; });
+  };
+  const stop = () => {
+    if (frame !== null) cancelAnimationFrame(frame);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+  };
+  return { update, finish, stop };
+}
+
+async function renderStreamingAnswer(response, activity, {
+  renderFinal = renderAnswer,
+  hideChartPayload = true,
+} = {}) {
   if (!response.body) throw new Error("Streaming is unavailable in this browser.");
   const wrapper = document.createElement("div");
   const answer = document.createElement("div");
   answer.className = "answer";
   wrapper.append(answer);
-  const animator = createAnswerAnimator(answer);
+  const pacer = createStreamPacer(answer);
   let message = null;
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -777,54 +923,67 @@ async function renderStreamingAnswer(response, activity) {
   let streamedAnswer = "";
 
   const updateVisibleStream = () => {
+    if (!hideChartPayload) {
+      pacer.update(streamedAnswer);
+      return;
+    }
     const marker = "BAR_CHART_JSON:";
     const markerIndex = streamedAnswer.indexOf(marker);
     if (markerIndex >= 0) {
-      animator.revealText(streamedAnswer.slice(0, markerIndex).trimEnd());
+      pacer.update(streamedAnswer.slice(0, markerIndex).trimEnd());
       return;
     }
     let hiddenSuffixLength = 0;
     for (let length = 1; length < marker.length; length += 1) {
       if (streamedAnswer.endsWith(marker.slice(0, length))) hiddenSuffixLength = length;
     }
-    animator.revealText(hiddenSuffixLength
+    pacer.update(hiddenSuffixLength
       ? streamedAnswer.slice(0, -hiddenSuffixLength)
       : streamedAnswer);
   };
 
-  while (true) {
-    const { value, done } = await reader.read();
-    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      const event = JSON.parse(line);
-      if (event.type === "error") throw new Error(event.detail);
-      if (event.type === "token") {
-        if (!message) message = appendChatMessage(wrapper, "assistant", "evidence");
-        streamedAnswer += event.content;
-        updateVisibleStream();
-        activity.remove();
-      } else if (event.type === "done") {
-        finalEvent = event;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const event = JSON.parse(line);
+        if (event.type === "error") throw new Error(event.detail);
+        if (event.type === "token") {
+          if (!message) message = appendChatMessage(wrapper, "assistant", "evidence");
+          streamedAnswer += event.content;
+          updateVisibleStream();
+          activity.remove();
+        } else if (event.type === "done") {
+          finalEvent = event;
+        }
       }
+      if (done) break;
     }
-    if (done) break;
+    if (buffer.trim()) {
+      const event = JSON.parse(buffer);
+      if (event.type === "error") throw new Error(event.detail);
+      if (event.type === "done") finalEvent = event;
+    }
+    if (!finalEvent) throw new Error("The answer stream ended unexpectedly.");
+    if (finalEvent.session_id && chatSessionStorageKey) {
+      chatSessionId = finalEvent.session_id;
+      sessionStorage.setItem(chatSessionStorageKey, chatSessionId);
+    }
+    if (!message) message = appendChatMessage(wrapper, "assistant", "evidence");
+    await pacer.finish();
+    pacer.stop();
+    wrapper.replaceChildren(...renderFinal(finalEvent).childNodes);
+    keepChatMessageInView(message);
+    return finalEvent;
+  } catch (error) {
+    pacer.stop();
+    message?.remove();
+    throw error;
   }
-  if (buffer.trim()) {
-    const event = JSON.parse(buffer);
-    if (event.type === "error") throw new Error(event.detail);
-    if (event.type === "done") finalEvent = event;
-  }
-  if (!finalEvent) throw new Error("The answer stream ended unexpectedly.");
-  if (finalEvent.session_id && chatSessionStorageKey) {
-    chatSessionId = finalEvent.session_id;
-    sessionStorage.setItem(chatSessionStorageKey, chatSessionId);
-  }
-  await animator.finish(finalEvent.answer);
-  wrapper.replaceChildren(...renderAnswer(finalEvent).childNodes);
-  keepChatMessageInView(message);
 }
 
 function renderComplianceReview(data) {
@@ -834,6 +993,7 @@ function renderComplianceReview(data) {
   renderAnswerContent(assessment, data.assessment, data.citations);
   wrapper.append(assessment);
   if (data.citations.length) wrapper.append(renderSourcePills(data.citations));
+  wrapper.append(createCopyMessageButton(data.assessment));
   return wrapper;
 }
 
@@ -1127,7 +1287,18 @@ if (page === "operation") {
         formData.append("instructions", instructions);
         formData.append("session_id", chatSessionId);
         form.querySelector("textarea").value = "";
-        response = await fetch("/v1/compliance/review", { method: "POST", body: formData });
+        response = await fetch("/v1/compliance/review/stream", { method: "POST", body: formData });
+        if (!response.ok) {
+          const errorData = await response.json().catch(() => ({}));
+          throw new Error(apiError(errorData));
+        }
+        const data = await renderStreamingAnswer(response, activity, {
+          renderFinal: renderComplianceReview,
+          hideChartPayload: false,
+        });
+        complianceDocumentName = data.document_name;
+        clearFileInput();
+        return;
       } else {
         const query = form.querySelector("textarea").value.trim();
         const limitInput = form.querySelector("input[type=number]");
@@ -1177,23 +1348,15 @@ if (page === "operation") {
       } else if (operation === "search") {
         showResult(renderSearch(data), "evidence");
       } else if (operation === "ask") {
-        const rendered = document.body.dataset.agent === "compliance"
-          ? renderComplianceReview(data)
-          : renderAnswer(data);
+        const rendered = renderAnswer(data);
         const answer = rendered.querySelector(".answer");
-        const answerText = document.body.dataset.agent === "compliance"
-          ? data.assessment
-          : data.answer;
+        const answerText = data.answer;
         answer.textContent = "";
         showResult(rendered, "evidence");
         activity.remove();
         await createAnswerAnimator(answer).finish(answerText);
         renderAnswerContent(answer, answerText, data.citations);
         keepChatMessageInView(answer.closest(".chat-message"));
-        if (document.body.dataset.agent === "compliance") {
-          complianceDocumentName = data.document_name;
-          clearFileInput();
-        }
       } else {
         showResult(renderAnswer(data), "evidence");
       }

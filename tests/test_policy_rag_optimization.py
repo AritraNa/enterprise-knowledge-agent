@@ -437,7 +437,7 @@ class PolicyRAGOptimizationTests(unittest.TestCase):
         self.assertEqual(len(state["evidence"]), 3)
         self.assertNotIn("Page:", workflow._format_evidence(state["evidence"]))
 
-    def test_stream_retries_source_dump_without_showing_it_to_user(self):
+    def test_stream_shows_source_dump_provisionally_then_retries_final_answer(self):
         workflow = PolicyRAGWorkflow(
             vector_store=FakeVectorStore(
                 [result("Customer Rights: request access or correction by email.", 0, "Customer Rights", 0.9)]
@@ -449,9 +449,9 @@ class PolicyRAGOptimizationTests(unittest.TestCase):
         events = list(workflow.stream("What rights can a person exercise?"))
         tokens = "".join(event["content"] for event in events if event["type"] == "token")
 
-        self.assertNotIn("Source:", tokens)
+        self.assertIn("Source:", tokens)
         self.assertIn("request access and correction", events[-1]["answer"])
-        self.assertEqual(tokens, events[-1]["answer"])
+        self.assertNotIn("Source:", events[-1]["answer"])
 
     def test_nonstream_answer_retries_source_dump(self):
         workflow = PolicyRAGWorkflow(
@@ -477,21 +477,24 @@ class PolicyRAGOptimizationTests(unittest.TestCase):
 
         events = list(workflow.stream("What is the rule?", limit=1))
 
-        self.assertEqual([event["type"] for event in events], ["token", "done"])
-        self.assertEqual(events[0]["content"], events[-1]["answer"])
+        self.assertEqual([event["type"] for event in events], ["token", "token", "done"])
+        self.assertEqual(
+            "".join(event["content"] for event in events if event["type"] == "token"),
+            events[-1]["answer"],
+        )
         self.assertEqual(events[-1]["answer"], "Grounded answer [1]")
         self.assertEqual(events[-1]["citations"][0]["page"], 8)
         self.assertIn("ttft_ms", events[-1]["metrics"])
         self.assertEqual(events[-1]["metrics"]["evidence_count"], 1)
 
-    def test_stream_shows_cited_answer_before_generation_finishes(self):
+    def test_stream_shows_uncited_chunk_before_generation_finishes(self):
         class TwoPartModel:
             second_part_requested = False
 
             def stream(self, messages):
-                yield FakeChunk("First rule [1].")
+                yield FakeChunk("First rule ")
                 self.second_part_requested = True
-                yield FakeChunk(" Second rule [1].")
+                yield FakeChunk("[1]. Second rule [1].")
 
         model = TwoPartModel()
         workflow = PolicyRAGWorkflow(
@@ -503,7 +506,7 @@ class PolicyRAGOptimizationTests(unittest.TestCase):
         events = workflow.stream("What are the rules?", limit=1)
         first = next(events)
 
-        self.assertEqual(first, {"type": "token", "content": "First rule [1]."})
+        self.assertEqual(first, {"type": "token", "content": "First rule "})
         self.assertFalse(model.second_part_requested)
         remaining = list(events)
         self.assertEqual(
@@ -511,7 +514,7 @@ class PolicyRAGOptimizationTests(unittest.TestCase):
             remaining[-1]["answer"],
         )
 
-    def test_stream_holds_uncited_answer_until_final_validation(self):
+    def test_stream_shows_uncited_answer_provisionally(self):
         class UncitedModel:
             def stream(self, messages):
                 yield FakeChunk("Unsupported answer")
@@ -525,8 +528,8 @@ class PolicyRAGOptimizationTests(unittest.TestCase):
 
         events = list(workflow.stream("What is the rule?", limit=1))
 
-        self.assertEqual([event["type"] for event in events], ["token", "done"])
-        self.assertEqual(events[0]["content"], events[-1]["answer"])
+        self.assertEqual([event["type"] for event in events], ["token", "token", "done"])
+        self.assertEqual(events[0]["content"], "Unsupported answer")
         self.assertNotIn("Unsupported", events[-1]["answer"])
 
     def test_requested_ordinal_promotes_matching_schedule_passage(self):
