@@ -300,6 +300,31 @@ the `state` volume.
   read-only results or returns the pending approval record.
 - `GET /v1/agent/actions` provides the persistent action audit trail.
 
+### Document drafting and reviewer feedback
+
+Three independent workflows are available in the browser under **Drafting**:
+
+- **Documents:** Upload a DOCX template containing named placeholders such as
+  `{{client_name}}` and `{{matter}}` using `POST /v1/templates/upload`. List
+  templates with `GET /v1/templates`, then call `POST /v1/documents/generate`
+  with `template_id` and a `fields` object. The response includes a draft ID,
+  preview, and authenticated download URL. `POST /v1/documents/generate/stream`
+  also emits NDJSON `status`, `token`, and `done` events for progressive preview.
+- **Feedback:** `POST /v1/feedback` records a correction and reason against a
+  draft. `GET /v1/feedback?status_filter=pending` lists the review queue.
+  `POST /v1/feedback/{feedback_id}/approve` indexes approved feedback in
+  Neo4j. Pending feedback does not influence generation.
+- **Policy responses:** `POST /v1/responses/draft` drafts from active policy
+  evidence and returns citations. `POST /v1/responses/draft/stream` emits
+  NDJSON `token` events as model text arrives and a final `done` event with
+  the saved draft and citations. Approved feedback may guide wording, while
+  active policies remain the source for factual claims.
+
+Templates and generated DOCX files are stored under `data/uploads/`; draft and
+review records use `APP_STATE_DB_PATH`. All outputs require human review.
+Template upload and feedback approval require the configured administrator key
+outside trusted local demo mode.
+
 ### Employee endpoints
 
 - `POST /v1/employees/upload` accepts one `.xlsx` file as multipart form data

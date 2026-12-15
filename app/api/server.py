@@ -8,6 +8,7 @@ from threading import RLock
 from time import perf_counter
 from typing import Annotated, Callable, Generic, Literal, TypeVar
 from uuid import uuid4
+from zipfile import BadZipFile
 
 from dotenv import load_dotenv
 from fastapi import (
@@ -20,7 +21,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import (
     FileResponse,
@@ -29,6 +30,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from openai import APIConnectionError, APITimeoutError
+from docx.opc.exceptions import PackageNotFoundError
 from starlette.concurrency import run_in_threadpool
 
 from app.graph.neo4j_client import Neo4jStore
@@ -43,6 +45,7 @@ from app.ingestion.web_importer import download_public_web_page
 from app.observability.metrics import MetricsStore
 from app.retrieval.employee_vector_store import EmployeeVectorStore
 from app.retrieval.policy_vector_store import PolicyVectorStore
+from app.retrieval.feedback_vector_store import FeedbackVectorStore
 from app.workflows.employee_rag import EmployeeRAGWorkflow
 from app.workflows.compliance_review import (
     ComplianceReviewWorkflow,
@@ -53,6 +56,10 @@ from app.workflows.policy_rag import PolicyRAGWorkflow
 from app.workflows.chat_sessions import ChatSessionStore
 from app.workflows.chat_model import build_chat_model
 from app.workflows.policy_comparison import PolicyVersionComparator
+from app.workflows.draft_store import DraftStore
+from app.workflows.document_generation import DocumentGenerationWorkflow, template_fields
+from app.workflows.feedback_workflow import FeedbackWorkflow
+from app.workflows.response_drafting import ResponseDraftingWorkflow
 
 load_dotenv()
 
@@ -63,6 +70,8 @@ POLICY_UPLOAD_DIR = Path("data/uploads/policies")
 EMPLOYEE_UPLOAD_DIR = Path("data/uploads/employees")
 COMPLIANCE_UPLOAD_DIR = Path("data/uploads/compliance-reviews")
 WEB_UPLOAD_DIR = Path("data/uploads/websites")
+TEMPLATE_UPLOAD_DIR = Path("data/uploads/templates")
+GENERATED_DOCUMENT_DIR = Path("data/uploads/generated")
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
 
 app = FastAPI(
@@ -127,6 +136,19 @@ _compliance_workflow = _LazyResource(
 _chat_sessions = _LazyResource(ChatSessionStore)
 _metrics = _LazyResource(MetricsStore)
 _agent_actions = _LazyResource(AgentActionStore)
+_draft_store = _LazyResource(DraftStore)
+_feedback_vector_store = _LazyResource(FeedbackVectorStore)
+_document_generation = _LazyResource(
+    lambda: DocumentGenerationWorkflow(_draft_store.get(), GENERATED_DOCUMENT_DIR)
+)
+_feedback_workflow = _LazyResource(
+    lambda: FeedbackWorkflow(_draft_store.get(), _feedback_vector_store.get())
+)
+_response_drafting = _LazyResource(
+    lambda: ResponseDraftingWorkflow(
+        _draft_store.get(), _policy_vector_store.get(), _feedback_vector_store.get()
+    )
+)
 _policy_comparator = PolicyVersionComparator()
 
 
@@ -140,6 +162,8 @@ def close_vector_store_drivers() -> None:
     _chat_sessions.close()
     _metrics.close()
     _agent_actions.close()
+    _draft_store.close()
+    _feedback_vector_store.close()
 
 
 @app.middleware("http")
@@ -352,6 +376,199 @@ class AgentApprovalRequest(BaseModel):
 class AgentRunRequest(BaseModel):
     instruction: str = Field(min_length=1, max_length=2_000)
     requested_by: str | None = Field(default=None, max_length=200)
+
+
+class TemplateResponse(BaseModel):
+    id: str
+    name: str
+    fields: list[str]
+
+
+class DocumentGenerateRequest(BaseModel):
+    template_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    fields: dict[str, str] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_field_size(self) -> "DocumentGenerateRequest":
+        if sum(len(value) for value in self.fields.values()) > 100_000:
+            raise ValueError("Template field values exceed the 100,000-character limit")
+        return self
+
+
+class ResponseDraftRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=2_000)
+    policy_type: str | None = None
+    owner_department: str | None = None
+
+
+class DraftResponse(BaseModel):
+    id: str
+    kind: Literal["document", "response"]
+    body: str
+    citations: list[Citation]
+    needs_review: bool
+    download_url: str | None = None
+
+
+class FeedbackRequest(BaseModel):
+    draft_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    correction: str = Field(min_length=1, max_length=8_000)
+    reason: str = Field(min_length=1, max_length=2_000)
+
+
+class FeedbackResponse(BaseModel):
+    id: str
+    draft_id: str
+    correction: str
+    reason: str
+    status: Literal["pending", "approved"]
+    draft_body: str | None = None
+
+
+def _draft_response(draft: dict) -> DraftResponse:
+    return DraftResponse(
+        id=draft["id"], kind=draft["kind"], body=draft["body"],
+        citations=draft["citations"], needs_review=draft["needs_review"],
+        download_url=(f"/v1/documents/{draft['id']}/download"
+                      if draft["kind"] == "document" else None),
+    )
+
+
+def _feedback_response(feedback: dict) -> FeedbackResponse:
+    draft = _draft_store.draft(feedback["draft_id"])
+    return FeedbackResponse(**feedback, draft_body=draft["body"] if draft else None)
+
+
+@app.post("/v1/templates/upload", response_model=TemplateResponse, status_code=201)
+async def upload_draft_template(
+    file: Annotated[UploadFile, File(description="DOCX template with {{field}} placeholders")],
+    x_admin_key: Annotated[str | None, Header()] = None,
+) -> TemplateResponse:
+    _require_admin_if_configured(x_admin_key)
+    path, name = await _save_upload(file, TEMPLATE_UPLOAD_DIR, {".docx"})
+    try:
+        fields = template_fields(path)
+        if not fields:
+            raise ValueError("Template must contain at least one {{field}} placeholder")
+        record = _draft_store.add_template(name, path, fields)
+        return TemplateResponse(**record)
+    except (ValueError, OSError, KeyError, PackageNotFoundError, BadZipFile) as error:
+        _remove_upload(path)
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except Exception:
+        _remove_upload(path)
+        raise
+
+
+@app.get("/v1/templates", response_model=list[TemplateResponse])
+def list_draft_templates() -> list[TemplateResponse]:
+    return [TemplateResponse(**item) for item in _draft_store.templates()]
+
+
+@app.post("/v1/documents/generate", response_model=DraftResponse)
+def generate_document(request: DocumentGenerateRequest) -> DraftResponse:
+    try:
+        draft = _document_generation.generate(request.template_id, request.fields)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except (ValueError, FileNotFoundError) as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return _draft_response(draft)
+
+
+@app.post("/v1/documents/generate/stream")
+def stream_generated_document(request: DocumentGenerateRequest) -> StreamingResponse:
+    def events():
+        yield json.dumps({"type": "status", "text": "Creating document"}) + "\n"
+        try:
+            draft = _document_generation.generate(request.template_id, request.fields)
+            for line in draft["body"].splitlines(keepends=True):
+                yield json.dumps({"type": "token", "text": line}) + "\n"
+            yield json.dumps({"type": "done", "draft": _draft_response(draft).model_dump()}) + "\n"
+        except (KeyError, ValueError, FileNotFoundError) as error:
+            yield json.dumps({"type": "error", "detail": str(error)}) + "\n"
+        except Exception:
+            logger.exception("Document generation stream failed")
+            yield json.dumps({"type": "error", "detail": "Document generation is unavailable"}) + "\n"
+
+    return StreamingResponse(
+        events(), media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/v1/documents/{draft_id}/download")
+def download_generated_document(draft_id: str) -> FileResponse:
+    draft = _draft_store.draft(draft_id)
+    if not draft or draft["kind"] != "document" or not draft["stored_path"]:
+        raise HTTPException(status_code=404, detail="Document draft not found")
+    path = Path(draft["stored_path"])
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Generated file is missing")
+    return FileResponse(path, filename=f"draft-{draft_id}.docx")
+
+
+@app.post("/v1/responses/draft", response_model=DraftResponse)
+def draft_policy_response(request: ResponseDraftRequest) -> DraftResponse:
+    try:
+        draft = _response_drafting.draft(
+            request.query,
+            {"policy_type": request.policy_type, "owner_department": request.owner_department},
+        )
+    except Exception as error:
+        logger.exception("Response drafting failed")
+        raise HTTPException(status_code=503, detail="Response drafting is unavailable") from error
+    return _draft_response(draft)
+
+
+@app.post("/v1/responses/draft/stream")
+def stream_policy_response_draft(request: ResponseDraftRequest) -> StreamingResponse:
+    def events():
+        try:
+            for event in _response_drafting.stream(
+                request.query,
+                {"policy_type": request.policy_type, "owner_department": request.owner_department},
+            ):
+                if event["type"] == "done":
+                    event = {"type": "done", "draft": _draft_response(event["draft"]).model_dump()}
+                yield json.dumps(event, separators=(",", ":")) + "\n"
+        except Exception:
+            logger.exception("Response draft stream failed")
+            yield json.dumps({"type": "error", "detail": "Response drafting is unavailable"}) + "\n"
+
+    return StreamingResponse(
+        events(), media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/v1/feedback", response_model=FeedbackResponse, status_code=201)
+def submit_draft_feedback(request: FeedbackRequest) -> FeedbackResponse:
+    try:
+        return _feedback_response(_feedback_workflow.submit(
+            request.draft_id, request.correction, request.reason
+        ))
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@app.get("/v1/feedback", response_model=list[FeedbackResponse])
+def list_draft_feedback(status_filter: Literal["pending", "approved"] | None = None) -> list[FeedbackResponse]:
+    return [_feedback_response(item) for item in _draft_store.feedback_list(status_filter)]
+
+
+@app.post("/v1/feedback/{feedback_id}/approve", response_model=FeedbackResponse)
+def approve_draft_feedback(
+    feedback_id: str, x_admin_key: Annotated[str | None, Header()] = None,
+) -> FeedbackResponse:
+    _require_admin_if_configured(x_admin_key)
+    try:
+        return _feedback_response(_feedback_workflow.approve(feedback_id))
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except Exception as error:
+        logger.exception("Unable to index approved feedback")
+        raise HTTPException(status_code=503, detail="Feedback indexing is unavailable") from error
 
 
 @app.get("/health")

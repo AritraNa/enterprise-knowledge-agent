@@ -24,3 +24,5 @@ data/fine_tuning/compiled/
 .DS_Store
 .pytest_cache/
 .mypy_cache/
+.hallmark/shots/
+app/web/static/.hallmark/
