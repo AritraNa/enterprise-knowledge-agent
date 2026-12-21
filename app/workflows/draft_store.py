@@ -1,5 +1,7 @@
 """Persistent records for templates, generated drafts, and reviewer feedback."""
 
+from app.security.access import scope_key, can_read, require_resource, source_dependencies, dependencies_readable
+
 import json
 import os
 import sqlite3
@@ -39,12 +41,23 @@ class DraftStore:
             """
         )
 
+        self._connection.execute("BEGIN IMMEDIATE")
+        for table in ("generated_drafts", "draft_feedback"):
+            columns = {row["name"] for row in self._connection.execute(f"PRAGMA table_info({table})")}
+            if "owner_scope" not in columns:
+                self._connection.execute(f"ALTER TABLE {table} ADD COLUMN owner_scope TEXT")
+            if table == "generated_drafts" and "sources_json" not in columns:
+                self._connection.execute("ALTER TABLE generated_drafts ADD COLUMN sources_json TEXT")
+        self._connection.commit()
+
     def close(self) -> None:
         with self._lock:
             self._connection.close()
 
     def add_template(self, name: str, path: Path, fields: list[str]) -> dict:
-        record = {"id": uuid4().hex, "name": name, "stored_path": str(path), "fields": fields}
+        resource_id = path.stem.rsplit("--", 1)[-1]
+        require_resource(resource_id)
+        record = {"id": resource_id, "name": name, "stored_path": str(path), "fields": fields}
         with self._lock:
             self._connection.execute(
                 "INSERT INTO draft_templates VALUES (?, ?, ?, ?, ?)",
@@ -58,14 +71,14 @@ class DraftStore:
             rows = self._connection.execute(
                 "SELECT * FROM draft_templates ORDER BY created_at DESC"
             ).fetchall()
-        return [self._template(row) for row in rows]
+        return [self._template(row) for row in rows if can_read(Path(row["stored_path"]).stem.rsplit("--", 1)[-1])]
 
     def template(self, template_id: str) -> dict | None:
         with self._lock:
             row = self._connection.execute(
                 "SELECT * FROM draft_templates WHERE id = ?", (template_id,)
             ).fetchone()
-        return self._template(row) if row else None
+        return self._template(row) if row and can_read(Path(row["stored_path"]).stem.rsplit("--", 1)[-1]) else None
 
     @staticmethod
     def _template(row: sqlite3.Row) -> dict:
@@ -80,13 +93,14 @@ class DraftStore:
         record = {
             "id": draft_id or uuid4().hex, "kind": kind, "template_id": template_id,
             "query_text": query_text, "body": body, "citations": citations,
+            "sources": source_dependencies(),
             "needs_review": needs_review, "stored_path": str(stored_path) if stored_path else None,
         }
         with self._lock:
             self._connection.execute(
-                "INSERT INTO generated_drafts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO generated_drafts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (record["id"], kind, template_id, query_text, body,
-                 json.dumps(citations), int(needs_review), record["stored_path"], time()),
+                 json.dumps(citations), int(needs_review), record["stored_path"], time(), scope_key(), json.dumps(record["sources"])),
             )
             self._connection.commit()
         return record
@@ -94,22 +108,27 @@ class DraftStore:
     def draft(self, draft_id: str) -> dict | None:
         with self._lock:
             row = self._connection.execute(
-                "SELECT * FROM generated_drafts WHERE id = ?", (draft_id,)
+                "SELECT * FROM generated_drafts WHERE id = ? AND owner_scope = ?", (draft_id, scope_key())
             ).fetchone()
         if not row:
             return None
-        return {"id": row["id"], "kind": row["kind"], "template_id": row["template_id"],
+        sources = json.loads(row["sources_json"]) if row["sources_json"] is not None else None
+        if not dependencies_readable(sources):
+            return None
+        return {"sources": sources, "id": row["id"], "kind": row["kind"], "template_id": row["template_id"],
                 "query_text": row["query_text"], "body": row["body"],
                 "citations": json.loads(row["citations_json"]),
                 "needs_review": bool(row["needs_review"]), "stored_path": row["stored_path"]}
 
     def add_feedback(self, draft_id: str, correction: str, reason: str) -> dict:
+        if self.draft(draft_id) is None:
+            raise KeyError("Draft not found")
         feedback_id = uuid4().hex
         with self._lock:
             self._connection.execute(
-                "INSERT INTO draft_feedback(id, draft_id, correction, reason, status, created_at) "
-                "VALUES (?, ?, ?, ?, 'pending', ?)",
-                (feedback_id, draft_id, correction, reason, time()),
+                "INSERT INTO draft_feedback(id, draft_id, correction, reason, status, created_at, owner_scope) "
+                "VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+                (feedback_id, draft_id, correction, reason, time(), scope_key()),
             )
             self._connection.commit()
         return self.feedback(feedback_id)
@@ -117,23 +136,25 @@ class DraftStore:
     def feedback(self, feedback_id: str) -> dict | None:
         with self._lock:
             row = self._connection.execute(
-                "SELECT * FROM draft_feedback WHERE id = ?", (feedback_id,)
+                "SELECT * FROM draft_feedback WHERE id = ? AND owner_scope = ?", (feedback_id, scope_key())
             ).fetchone()
-        return dict(row) if row else None
+        return dict(row) if row and self.draft(row["draft_id"]) is not None else None
 
     def feedback_list(self, status: str | None = None) -> list[dict]:
         with self._lock:
             rows = self._connection.execute(
-                "SELECT * FROM draft_feedback WHERE (? IS NULL OR status = ?) "
-                "ORDER BY created_at DESC", (status, status)
+                "SELECT * FROM draft_feedback WHERE (? IS NULL OR status = ?) AND owner_scope = ? "
+                "ORDER BY created_at DESC", (status, status, scope_key())
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [dict(row) for row in rows if self.draft(row["draft_id"]) is not None]
 
     def approve_feedback(self, feedback_id: str) -> dict:
+        if self.feedback(feedback_id) is None:
+            raise KeyError("Feedback not found")
         with self._lock:
             self._connection.execute(
                 "UPDATE draft_feedback SET status = 'approved', approved_at = ? "
-                "WHERE id = ? AND status = 'pending'", (time(), feedback_id)
+                "WHERE id = ? AND owner_scope = ? AND status = 'pending'", (time(), feedback_id, scope_key())
             )
             self._connection.commit()
         return self.feedback(feedback_id)

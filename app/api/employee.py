@@ -1,4 +1,5 @@
 from neo4j import Driver
+from app.security.access import employee_predicate, query_parameters
 
 
 class EmployeeAPIRepository:
@@ -21,7 +22,8 @@ class EmployeeAPIRepository:
         """
 
         with self.driver.session() as session:
-            result = session.run(query, name=name)
+            query = query.replace("WHERE toLower", "WHERE " + employee_predicate().replace("employee.", "e.") + " AND toLower")
+            result = session.run(query, name=name, **query_parameters())
             return result.single()
 
     def find_by_department(self, department: str):
@@ -39,7 +41,8 @@ class EmployeeAPIRepository:
         """
 
         with self.driver.session() as session:
-            return list(session.run(query, department=department))
+            query = query.replace("WHERE toLower", "WHERE " + employee_predicate().replace("employee.", "e.") + " AND toLower")
+            return list(session.run(query, department=department, **query_parameters()))
 
     def get_source(self, employee_id: str):
         query = """
@@ -57,4 +60,5 @@ class EmployeeAPIRepository:
         """
 
         with self.driver.session() as session:
-            return session.run(query, employee_id=employee_id).single()
+            query = query.replace("        RETURN", "        WHERE " + employee_predicate().replace("employee.", "e.") + " RETURN")
+            return session.run(query, employee_id=employee_id, **query_parameters()).single()

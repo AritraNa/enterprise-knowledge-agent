@@ -1,41 +1,40 @@
 import json
 import logging
 import os
-import secrets
+import re
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 from threading import RLock
 from time import perf_counter
-from typing import Annotated, Callable, Generic, Literal, TypeVar
+from typing import Annotated, Generic, Literal, TypeVar
 from uuid import uuid4
 from zipfile import BadZipFile
 
+from docx.opc.exceptions import PackageNotFoundError
 from dotenv import load_dotenv
 from fastapi import (
     FastAPI,
     File,
     Form,
-    Header,
     HTTPException,
     Request,
     UploadFile,
     status,
 )
-from pydantic import BaseModel, Field, model_validator
-from fastapi.staticfiles import StaticFiles
 from fastapi.responses import (
     FileResponse,
-    JSONResponse,
-    RedirectResponse,
     StreamingResponse,
 )
-from openai import APIConnectionError, APITimeoutError
-from docx.opc.exceptions import PackageNotFoundError
+from openai import APIConnectionError, APIStatusError, APITimeoutError
+from pydantic import BaseModel, Field, model_validator
 from starlette.concurrency import run_in_threadpool
 
+from app.agents.actions import AGENT_TOOL_SCHEMAS, AgentActionStore
+from app.api.access import SecurityMiddleware, close_repository
+from app.api.access import router as access_router
 from app.graph.neo4j_client import Neo4jStore
 from app.graph.repository import EmployeeRepository, IngestionJobRepository
-from app.agents.actions import AGENT_TOOL_SCHEMAS, AgentActionStore
 from app.ingestion.document_importer import (
     SUPPORTED_DOCUMENT_EXTENSIONS,
     KnowledgeDocumentImporter,
@@ -44,21 +43,33 @@ from app.ingestion.employee_importer import EmployeeImporter
 from app.ingestion.web_importer import download_public_web_page
 from app.observability.metrics import MetricsStore
 from app.retrieval.employee_vector_store import EmployeeVectorStore
-from app.retrieval.policy_vector_store import PolicyVectorStore
 from app.retrieval.feedback_vector_store import FeedbackVectorStore
-from app.workflows.employee_rag import EmployeeRAGWorkflow
+from app.retrieval.policy_vector_store import PolicyVectorStore
+from app.security.access import (
+    can_read,
+    context,
+    principal,
+    require,
+    require_resource,
+    validate_visibility,
+)
+from app.workflows.chat_model import build_chat_model
+from app.workflows.chat_sessions import ChatSessionStore
 from app.workflows.compliance_review import (
     ComplianceReviewWorkflow,
     EmptyComplianceResponseError,
     IncompleteComplianceResponseError,
 )
-from app.workflows.policy_rag import PolicyRAGWorkflow
-from app.workflows.chat_sessions import ChatSessionStore
-from app.workflows.chat_model import build_chat_model
-from app.workflows.policy_comparison import PolicyVersionComparator
+from app.workflows.document_drafting import DocumentDraftingWorkflow
+from app.workflows.document_generation import (
+    DocumentGenerationWorkflow,
+    template_fields,
+)
 from app.workflows.draft_store import DraftStore
-from app.workflows.document_generation import DocumentGenerationWorkflow, template_fields
+from app.workflows.employee_rag import EmployeeRAGWorkflow
 from app.workflows.feedback_workflow import FeedbackWorkflow
+from app.workflows.policy_comparison import PolicyVersionComparator
+from app.workflows.policy_rag import PolicyRAGWorkflow
 from app.workflows.response_drafting import ResponseDraftingWorkflow
 
 load_dotenv()
@@ -80,13 +91,8 @@ app = FastAPI(
     description="Upload, search, and ask questions over enterprise policy and employee data.",
 )
 
-@app.get("/ui/", include_in_schema=False)
-def knowledge_agent_home() -> RedirectResponse:
-    """Open the main Knowledge Agent directly in policy chat."""
-    return RedirectResponse(url="/ui/policies-ask.html", status_code=307)
+app.include_router(access_router)
 
-
-app.mount("/ui", StaticFiles(directory="app/web/static", html=True), name="ui")
 
 class _LazyResource(Generic[T]):
     """Create external resources on first use instead of during module import."""
@@ -141,6 +147,14 @@ _feedback_vector_store = _LazyResource(FeedbackVectorStore)
 _document_generation = _LazyResource(
     lambda: DocumentGenerationWorkflow(_draft_store.get(), GENERATED_DOCUMENT_DIR)
 )
+_document_drafting = _LazyResource(
+    lambda: DocumentDraftingWorkflow(
+        _draft_store.get(),
+        GENERATED_DOCUMENT_DIR,
+        _policy_vector_store.get(),
+        _employee_vector_store.get(),
+    )
+)
 _feedback_workflow = _LazyResource(
     lambda: FeedbackWorkflow(_draft_store.get(), _feedback_vector_store.get())
 )
@@ -154,6 +168,7 @@ _policy_comparator = PolicyVersionComparator()
 
 @app.on_event("shutdown")
 def close_vector_store_drivers() -> None:
+    close_repository()
     _policy_vector_store.close()
     _employee_vector_store.close()
     _policy_workflow.close()
@@ -172,19 +187,6 @@ async def record_request_metrics(request: Request, call_next):
     status_code = 500
     error_type = None
     try:
-        if request.url.path.startswith("/v1/") and not _demo_access_allowed(
-            request.headers.get("x-admin-key")
-        ):
-            status_code = status.HTTP_401_UNAUTHORIZED
-            return JSONResponse(
-                status_code=status_code,
-                content={
-                    "detail": (
-                        "A valid X-Admin-Key header is required. Set "
-                        "LOCAL_DEMO_MODE=true only for a trusted local demo."
-                    )
-                },
-            )
         response = await call_next(request)
         status_code = response.status_code
         return response
@@ -207,6 +209,9 @@ async def record_request_metrics(request: Request, call_next):
                 logger.exception("Unable to persist request metrics")
 
 
+app.add_middleware(SecurityMiddleware)
+
+
 class QueryRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2_000)
     limit: int = Field(default=5, ge=1, le=100)
@@ -222,7 +227,8 @@ class PolicyQueryRequest(QueryRequest):
     effective_date: str | None = None
 
 
-class EmployeeQueryRequest(QueryRequest):
+class
+EmployeeQueryRequest(QueryRequest):
     session_id: str | None = Field(
         default=None, min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"
     )
@@ -327,6 +333,8 @@ class ComplianceReviewResponse(BaseModel):
 
 
 class WebsiteIngestRequest(BaseModel):
+    visibility: Literal["personal", "department", "organization"] = "personal"
+    department_id: str | None = None
     url: str = Field(min_length=8, max_length=2_048)
     policy_type: str = Field(default="Web")
     owner_department: str | None = None
@@ -427,10 +435,16 @@ class FeedbackResponse(BaseModel):
 
 def _draft_response(draft: dict) -> DraftResponse:
     return DraftResponse(
-        id=draft["id"], kind=draft["kind"], body=draft["body"],
-        citations=draft["citations"], needs_review=draft["needs_review"],
-        download_url=(f"/v1/documents/{draft['id']}/download"
-                      if draft["kind"] == "document" else None),
+        id=draft["id"],
+        kind=draft["kind"],
+        body=draft["body"],
+        citations=draft["citations"],
+        needs_review=draft["needs_review"],
+        download_url=(
+            f"/v1/documents/{draft['id']}/download"
+            if draft["kind"] == "document"
+            else None
+        ),
     )
 
 
@@ -441,15 +455,19 @@ def _feedback_response(feedback: dict) -> FeedbackResponse:
 
 @app.post("/v1/templates/upload", response_model=TemplateResponse, status_code=201)
 async def upload_draft_template(
-    file: Annotated[UploadFile, File(description="DOCX template with {{field}} placeholders")],
-    x_admin_key: Annotated[str | None, Header()] = None,
+    file: Annotated[
+        UploadFile, File(description="DOCX template; placeholders are optional")
+    ],
+    visibility: Annotated[
+        Literal["personal", "department", "organization"], Form()
+    ] = "personal",
+    department_id: Annotated[str | None, Form()] = None,
 ) -> TemplateResponse:
-    _require_admin_if_configured(x_admin_key)
+    validate_visibility(visibility, department_id)
     path, name = await _save_upload(file, TEMPLATE_UPLOAD_DIR, {".docx"})
+    _register_upload(path, "template", visibility, department_id)
     try:
         fields = template_fields(path)
-        if not fields:
-            raise ValueError("Template must contain at least one {{field}} placeholder")
         record = _draft_store.add_template(name, path, fields)
         return TemplateResponse(**record)
     except (ValueError, OSError, KeyError, PackageNotFoundError, BadZipFile) as error:
@@ -484,15 +502,134 @@ def stream_generated_document(request: DocumentGenerateRequest) -> StreamingResp
             draft = _document_generation.generate(request.template_id, request.fields)
             for line in draft["body"].splitlines(keepends=True):
                 yield json.dumps({"type": "token", "text": line}) + "\n"
-            yield json.dumps({"type": "done", "draft": _draft_response(draft).model_dump()}) + "\n"
+            yield (
+                json.dumps(
+                    {"type": "done", "draft": _draft_response(draft).model_dump()}
+                )
+                + "\n"
+            )
         except (KeyError, ValueError, FileNotFoundError) as error:
             yield json.dumps({"type": "error", "detail": str(error)}) + "\n"
         except Exception:
             logger.exception("Document generation stream failed")
-            yield json.dumps({"type": "error", "detail": "Document generation is unavailable"}) + "\n"
+            yield (
+                json.dumps(
+                    {"type": "error", "detail": "Document generation is unavailable"}
+                )
+                + "\n"
+            )
 
     return StreamingResponse(
-        events(), media_type="application/x-ndjson",
+        events(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/v1/documents/draft/stream")
+async def stream_document_draft(
+    prompt: Annotated[str, Form(min_length=1, max_length=5_000)],
+    template_id: Annotated[str | None, Form()] = None,
+    fields_json: Annotated[str | None, Form()] = None,
+    file: Annotated[
+        UploadFile | None,
+        File(description="Optional one-time source document for this draft"),
+    ] = None,
+) -> StreamingResponse:
+    """Create a context-grounded DOCX or apply prompt edits to a selected template."""
+    try:
+        fields = json.loads(fields_json or "{}")
+    except json.JSONDecodeError as error:
+        raise HTTPException(
+            status_code=422, detail="Template field values are invalid."
+        ) from error
+    if not isinstance(fields, dict) or any(
+        not isinstance(key, str) or not isinstance(value, str)
+        for key, value in fields.items()
+    ):
+        raise HTTPException(
+            status_code=422, detail="Template field values must be text."
+        )
+    if len(fields) > 100 or sum(len(value) for value in fields.values()) > 100_000:
+        raise HTTPException(
+            status_code=422, detail="Template field values exceed the allowed size."
+        )
+    if template_id and not re.fullmatch(r"[a-f0-9]{32}", template_id):
+        raise HTTPException(status_code=422, detail="Template identifier is invalid.")
+
+    attachment_chunks = []
+    if file is not None:
+        stored_path, original_name = await _save_upload(
+            file, COMPLIANCE_UPLOAD_DIR, SUPPORTED_DOCUMENT_EXTENSIONS
+        )
+        try:
+            attachment_chunks = await run_in_threadpool(
+                KnowledgeDocumentImporter().load, stored_path, original_name
+            )
+            if not attachment_chunks:
+                raise HTTPException(
+                    status_code=422,
+                    detail="The attached document did not contain readable text.",
+                )
+        except HTTPException:
+            raise
+        except Exception as error:
+            logger.exception(
+                "Unable to extract one-time drafting context from %s", original_name
+            )
+            raise HTTPException(
+                status_code=422,
+                detail="Unable to extract text from the attached document.",
+            ) from error
+        finally:
+            stored_path.unlink(missing_ok=True)
+
+    def events():
+        try:
+            for event in _document_drafting.get().stream(
+                prompt.strip(),
+                template_id=template_id,
+                fields=fields,
+                attachment_chunks=attachment_chunks,
+            ):
+                if event.get("type") == "done":
+                    event = {
+                        "type": "done",
+                        "draft": _draft_response(event["draft"]).model_dump(),
+                    }
+                yield event
+        except APIStatusError as error:
+            logger.warning("Document model returned HTTP %s", error.status_code)
+            detail = (
+                "The configured document model is temporarily degraded at its provider. Try again later or configure another model."
+                if "DEGRADED" in str(error).upper()
+                else "The document model is rate limited. Try again shortly."
+                if error.status_code == 429
+                else f"The document model rejected this request (HTTP {error.status_code})."
+            )
+            yield {"type": "error", "detail": detail}
+        except APITimeoutError:
+            logger.warning("Document model timed out")
+            yield {
+                "type": "error",
+                "detail": "The document model timed out. Try again.",
+            }
+        except APIConnectionError:
+            logger.warning("Document model connection failed")
+            yield {
+                "type": "error",
+                "detail": "The document model is unreachable. Try again shortly.",
+            }
+        except Exception:
+            logger.exception("Document drafting failed")
+            yield {"type": "error", "detail": "Document drafting is unavailable."}
+
+    return StreamingResponse(
+        (
+            json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
+            for event in events()
+        ),
+        media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
@@ -513,11 +650,16 @@ def draft_policy_response(request: ResponseDraftRequest) -> DraftResponse:
     try:
         draft = _response_drafting.draft(
             request.query,
-            {"policy_type": request.policy_type, "owner_department": request.owner_department},
+            {
+                "policy_type": request.policy_type,
+                "owner_department": request.owner_department,
+            },
         )
     except Exception as error:
         logger.exception("Response drafting failed")
-        raise HTTPException(status_code=503, detail="Response drafting is unavailable") from error
+        raise HTTPException(
+            status_code=503, detail="Response drafting is unavailable"
+        ) from error
     return _draft_response(draft)
 
 
@@ -527,17 +669,29 @@ def stream_policy_response_draft(request: ResponseDraftRequest) -> StreamingResp
         try:
             for event in _response_drafting.stream(
                 request.query,
-                {"policy_type": request.policy_type, "owner_department": request.owner_department},
+                {
+                    "policy_type": request.policy_type,
+                    "owner_department": request.owner_department,
+                },
             ):
                 if event["type"] == "done":
-                    event = {"type": "done", "draft": _draft_response(event["draft"]).model_dump()}
+                    event = {
+                        "type": "done",
+                        "draft": _draft_response(event["draft"]).model_dump(),
+                    }
                 yield json.dumps(event, separators=(",", ":")) + "\n"
         except Exception:
             logger.exception("Response draft stream failed")
-            yield json.dumps({"type": "error", "detail": "Response drafting is unavailable"}) + "\n"
+            yield (
+                json.dumps(
+                    {"type": "error", "detail": "Response drafting is unavailable"}
+                )
+                + "\n"
+            )
 
     return StreamingResponse(
-        events(), media_type="application/x-ndjson",
+        events(),
+        media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
@@ -545,30 +699,38 @@ def stream_policy_response_draft(request: ResponseDraftRequest) -> StreamingResp
 @app.post("/v1/feedback", response_model=FeedbackResponse, status_code=201)
 def submit_draft_feedback(request: FeedbackRequest) -> FeedbackResponse:
     try:
-        return _feedback_response(_feedback_workflow.submit(
-            request.draft_id, request.correction, request.reason
-        ))
+        return _feedback_response(
+            _feedback_workflow.submit(
+                request.draft_id, request.correction, request.reason
+            )
+        )
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
 
 
 @app.get("/v1/feedback", response_model=list[FeedbackResponse])
-def list_draft_feedback(status_filter: Literal["pending", "approved"] | None = None) -> list[FeedbackResponse]:
-    return [_feedback_response(item) for item in _draft_store.feedback_list(status_filter)]
+def list_draft_feedback(
+    status_filter: Literal["pending", "approved"] | None = None,
+) -> list[FeedbackResponse]:
+    return [
+        _feedback_response(item) for item in _draft_store.feedback_list(status_filter)
+    ]
 
 
 @app.post("/v1/feedback/{feedback_id}/approve", response_model=FeedbackResponse)
 def approve_draft_feedback(
-    feedback_id: str, x_admin_key: Annotated[str | None, Header()] = None,
+    feedback_id: str,
 ) -> FeedbackResponse:
-    _require_admin_if_configured(x_admin_key)
+    require("review_feedback")
     try:
         return _feedback_response(_feedback_workflow.approve(feedback_id))
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except Exception as error:
         logger.exception("Unable to index approved feedback")
-        raise HTTPException(status_code=503, detail="Feedback indexing is unavailable") from error
+        raise HTTPException(
+            status_code=503, detail="Feedback indexing is unavailable"
+        ) from error
 
 
 @app.get("/health")
@@ -607,10 +769,16 @@ async def upload_policy(
     owner_department: Annotated[str | None, Form()] = None,
     effective_date: Annotated[str | None, Form()] = None,
     version: Annotated[str | None, Form()] = None,
+    visibility: Annotated[
+        Literal["personal", "department", "organization"], Form()
+    ] = "personal",
+    department_id: Annotated[str | None, Form()] = None,
 ) -> IngestResponse:
+    validate_visibility(visibility, department_id)
     stored_path, original_name = await _save_upload(
         file, POLICY_UPLOAD_DIR, SUPPORTED_DOCUMENT_EXTENSIONS
     )
+    _register_upload(stored_path, "document", visibility, department_id)
     try:
         records_indexed = await run_in_threadpool(
             _ingest_policy,
@@ -645,6 +813,7 @@ async def upload_policy(
     status_code=status.HTTP_201_CREATED,
 )
 async def ingest_website(request: WebsiteIngestRequest) -> IngestResponse:
+    validate_visibility(request.visibility, request.department_id)
     stored_path: Path | None = None
     try:
         stored_path, final_url = await run_in_threadpool(
@@ -652,6 +821,9 @@ async def ingest_website(request: WebsiteIngestRequest) -> IngestResponse:
             request.url,
             WEB_UPLOAD_DIR,
             max_bytes=MAX_UPLOAD_BYTES,
+        )
+        _register_upload(
+            stored_path, "document", request.visibility, request.department_id
         )
         records_indexed = await run_in_threadpool(
             _ingest_policy,
@@ -687,10 +859,17 @@ async def ingest_website(request: WebsiteIngestRequest) -> IngestResponse:
 )
 async def upload_employees(
     file: Annotated[UploadFile, File(description="An employee .xlsx spreadsheet")],
+    visibility: Annotated[
+        Literal["personal", "department", "organization"], Form()
+    ] = "personal",
+    department_id: Annotated[str | None, Form()] = None,
 ) -> IngestResponse:
+    validate_visibility(visibility, department_id)
+    require("manage_employees")
     stored_path, original_name = await _save_upload(
         file, EMPLOYEE_UPLOAD_DIR, {".xlsx"}
     )
+    _register_upload(stored_path, "employees", visibility, department_id)
     try:
         records_indexed = await run_in_threadpool(_ingest_employees, stored_path)
     except Exception as error:
@@ -730,17 +909,27 @@ def download_upload(
     if collection == "policies":
         stored_path = _find_policy_upload(upload_id)
     else:
+        require("view_compensation")
         stored_path = _find_upload(EMPLOYEE_UPLOAD_DIR, {".xlsx"}, upload_id)
     if stored_path is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Uploaded file not found."
         )
+    if collection == "employees" and not principal().admin:
+        departments = context().repository.employee_source_departments(
+            principal().org_id, upload_id
+        )
+        if not departments.issubset(set(principal().departments)):
+            raise HTTPException(
+                403, "This spreadsheet contains departments outside your access"
+            )
     return FileResponse(stored_path, filename=stored_path.name)
 
 
 @app.delete("/v1/policies/uploads/{upload_id}", response_model=DeletePolicyResponse)
 def delete_policy_upload(upload_id: str) -> DeletePolicyResponse:
     """Delete the stored PDF and its PolicyDocument graph, sections, and chunks."""
+    require_resource(upload_id, delete=True)
     stored_path = _find_policy_upload(upload_id)
     if stored_path is None:
         raise HTTPException(
@@ -750,6 +939,7 @@ def delete_policy_upload(upload_id: str) -> DeletePolicyResponse:
     try:
         records_removed = _policy_vector_store.delete_source(str(stored_path.resolve()))
         stored_path.unlink()
+        context().repository.retire_resource(upload_id, principal().org_id)
     except Exception as error:
         logger.exception("Policy deletion failed for upload %s", upload_id)
         raise HTTPException(
@@ -784,9 +974,8 @@ def search_policies(request: PolicyQueryRequest) -> SearchResponse:
 @app.post("/v1/employees/search", response_model=SearchResponse)
 def search_employees(
     request: EmployeeQueryRequest,
-    x_api_key: Annotated[str | None, Header()] = None,
 ) -> SearchResponse:
-    include_sensitive = _can_view_sensitive_employee_data(x_api_key)
+    include_sensitive = principal().can("view_compensation")
     results = _employee_vector_store.search_with_scores(
         request.query,
         request.limit,
@@ -802,10 +991,8 @@ def search_employees(
 
 
 @app.get("/v1/employees/analytics", response_model=EmployeeAnalyticsResponse)
-def employee_analytics(
-    x_api_key: Annotated[str | None, Header()] = None,
-) -> EmployeeAnalyticsResponse:
-    include_salary = _can_view_sensitive_employee_data(x_api_key)
+def employee_analytics() -> EmployeeAnalyticsResponse:
+    include_salary = principal().can("view_compensation")
     try:
         result = _employee_vector_store.analytics(include_salary=include_salary)
     except Exception as error:
@@ -843,7 +1030,10 @@ def ask_policies(request: PolicyQueryRequest) -> AskResponse:
             detail="Policy answer service is unavailable.",
         ) from error
     _chat_sessions.add_turn(
-        "policies", session_id, request.query, result["answer"],
+        "policies",
+        session_id,
+        request.query,
+        result["answer"],
         response=_chat_turn_metadata(result),
     )
     return _ask_response("policies", session_id, result)
@@ -870,7 +1060,10 @@ def stream_policy_answer(request: PolicyQueryRequest) -> StreamingResponse:
                 if event.get("type") == "done":
                     event["session_id"] = session_id
                     _chat_sessions.add_turn(
-                        "policies", session_id, request.query, event["answer"],
+                        "policies",
+                        session_id,
+                        request.query,
+                        event["answer"],
                         response=_chat_turn_metadata(event),
                     )
                     metrics = event.get("metrics", {})
@@ -892,13 +1085,16 @@ def stream_policy_answer(request: PolicyQueryRequest) -> StreamingResponse:
                 duration_ms=(perf_counter() - started) * 1000,
                 error_type=type(error).__name__,
             )
-            yield json.dumps(
-                {
-                    "type": "error",
-                    "detail": "Policy answer service is unavailable.",
-                },
-                separators=(",", ":"),
-            ) + "\n"
+            yield (
+                json.dumps(
+                    {
+                        "type": "error",
+                        "detail": "Policy answer service is unavailable.",
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+            )
 
     return StreamingResponse(
         events(),
@@ -976,7 +1172,9 @@ async def review_compliance_document(
             detail="The compliance model is unavailable. Please try again later.",
         ) from error
     except (EmptyComplianceResponseError, IncompleteComplianceResponseError) as error:
-        logger.warning("Compliance model returned no complete assessment for %s", original_name)
+        logger.warning(
+            "Compliance model returned no complete assessment for %s", original_name
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(error) or "The compliance model returned no answer.",
@@ -1104,7 +1302,8 @@ async def stream_compliance_review(
                             response.assessment,
                             response={
                                 "citations": [
-                                    citation.model_dump() for citation in response.citations
+                                    citation.model_dump()
+                                    for citation in response.citations
                                 ],
                                 "document_name": original_name,
                             },
@@ -1119,15 +1318,26 @@ async def stream_compliance_review(
             logger.warning("Compliance model is unavailable for %s", original_name)
             detail = "The compliance model is unavailable. Please try again later."
             yield json.dumps({"type": "error", "detail": detail}) + "\n"
-        except (EmptyComplianceResponseError, IncompleteComplianceResponseError) as error:
-            logger.warning("Compliance model returned no complete assessment for %s", original_name)
+        except (
+            EmptyComplianceResponseError,
+            IncompleteComplianceResponseError,
+        ) as error:
+            logger.warning(
+                "Compliance model returned no complete assessment for %s", original_name
+            )
             detail = str(error) or "The compliance model returned no answer."
             yield json.dumps({"type": "error", "detail": detail}) + "\n"
         except Exception:
             logger.exception("Compliance review stream failed for %s", original_name)
-            yield json.dumps({
-                "type": "error", "detail": "Unable to complete the compliance review."
-            }) + "\n"
+            yield (
+                json.dumps(
+                    {
+                        "type": "error",
+                        "detail": "Unable to complete the compliance review.",
+                    }
+                )
+                + "\n"
+            )
         finally:
             if new_upload and not retained:
                 _remove_upload(stored_path)
@@ -1142,13 +1352,12 @@ async def stream_compliance_review(
 @app.post("/v1/employees/ask", response_model=AskResponse)
 def ask_employees(
     request: EmployeeQueryRequest,
-    x_api_key: Annotated[str | None, Header()] = None,
 ) -> AskResponse:
     session_id = _resolve_session_id(request.session_id)
     history = _chat_sessions.history("employees", session_id)
     try:
         filters = _employee_filters(request)
-        filters["include_sensitive"] = _can_view_sensitive_employee_data(x_api_key)
+        filters["include_sensitive"] = principal().can("view_compensation")
         result = _employee_workflow.ask(
             request.query, request.limit, filters=filters, history=history
         )
@@ -1159,7 +1368,10 @@ def ask_employees(
             detail="Employee answer service is unavailable.",
         ) from error
     _chat_sessions.add_turn(
-        "employees", session_id, request.query, result["answer"],
+        "employees",
+        session_id,
+        request.query,
+        result["answer"],
         response=_chat_turn_metadata(result),
     )
     return _ask_response("employees", session_id, result)
@@ -1174,7 +1386,8 @@ def get_chat_session(
 ) -> ChatSessionResponse:
     document = (
         _chat_sessions.document("compliance", session_id)
-        if collection == "compliance" else None
+        if collection == "compliance"
+        else None
     )
     return ChatSessionResponse(
         collection=collection,
@@ -1220,18 +1433,16 @@ def compare_policy_versions(request: PolicyCompareRequest) -> PolicyComparisonRe
 @app.get("/v1/observability/summary")
 def observability_summary(
     hours: int = 24,
-    x_admin_key: Annotated[str | None, Header()] = None,
 ) -> dict:
-    _require_admin_if_configured(x_admin_key)
+    require("view_observability")
     return _metrics.summary(hours)
 
 
 @app.get("/v1/observability/events")
 def observability_events(
     limit: int = 100,
-    x_admin_key: Annotated[str | None, Header()] = None,
 ) -> list[dict]:
-    _require_admin_if_configured(x_admin_key)
+    require("view_observability")
     return _metrics.recent(limit)
 
 
@@ -1239,7 +1450,7 @@ def observability_events(
 def create_agent_action(request: AgentActionRequest) -> dict:
     try:
         action = _agent_actions.create(
-            request.tool, request.arguments, request.requested_by
+            request.tool, request.arguments, principal().user_id
         )
         if action["status"] == "approved":
             action = _execute_agent_action(action)
@@ -1273,7 +1484,7 @@ def run_agent(request: AgentRunRequest) -> dict:
         actions = []
         for call in tool_calls:
             action = _agent_actions.create(
-                str(call["name"]), dict(call.get("args") or {}), request.requested_by
+                str(call["name"]), dict(call.get("args") or {}), principal().user_id
             )
             if action["status"] == "approved":
                 action = _execute_agent_action(action)
@@ -1318,9 +1529,8 @@ def run_agent(request: AgentRunRequest) -> dict:
 @app.get("/v1/agent/actions")
 def list_agent_actions(
     limit: int = 100,
-    x_admin_key: Annotated[str | None, Header()] = None,
 ) -> list[dict]:
-    _require_admin_if_configured(x_admin_key)
+    require("approve_actions")
     return _agent_actions.list(limit)
 
 
@@ -1328,11 +1538,10 @@ def list_agent_actions(
 def approve_agent_action(
     action_id: str,
     request: AgentApprovalRequest,
-    x_admin_key: Annotated[str | None, Header()] = None,
 ) -> dict:
-    _require_admin(x_admin_key)
+    require("approve_actions")
     try:
-        action = _agent_actions.approve(action_id, request.approved_by)
+        action = _agent_actions.approve(action_id, principal().user_id)
         return _execute_agent_action(action)
     except KeyError as error:
         raise HTTPException(
@@ -1361,7 +1570,7 @@ async def _save_upload(
         ).strip("-_")
         or "upload"
     )
-    stored_path = destination_dir / f"{safe_stem}--{uuid4().hex[:8]}{suffix}"
+    stored_path = destination_dir / f"{safe_stem}--{uuid4().hex}{suffix}"
     bytes_written = 0
 
     try:
@@ -1383,8 +1592,29 @@ async def _save_upload(
     return stored_path, original_name
 
 
+def _register_upload(
+    path: Path, kind: str, visibility: str, department_id: str | None
+) -> None:
+    try:
+        context().repository.register_resource(
+            principal(),
+            _upload_id(path),
+            path=str(path.resolve()),
+            kind=kind,
+            visibility=visibility,
+            department_id=department_id,
+        )
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+
+
 def _remove_upload(path: Path) -> None:
     """Best-effort cleanup that never masks the primary request outcome."""
+    try:
+        context().repository.retire_resource(_upload_id(path), principal().org_id)
+    except Exception:
+        logger.exception("Unable to retire upload access metadata")
     try:
         path.unlink(missing_ok=True)
     except OSError:
@@ -1409,6 +1639,7 @@ def _list_uploads(
     return [
         UploadedFile(display_name=path.name, upload_id=_upload_id(path))
         for path in uploads
+        if can_read(_upload_id(path))
     ]
 
 
@@ -1422,6 +1653,7 @@ def _find_upload(
             path.is_file()
             and path.suffix.lower() in allowed_extensions
             and _upload_id(path) == upload_id
+            and can_read(upload_id)
         ):
             return path
     return None
@@ -1446,49 +1678,14 @@ def _ingest_policy(
     _policy_vector_store.replace_source(
         chunks,
         source_hash=source_hash,
+        resource_id=_upload_id(path),
+        org_id=principal().org_id,
         policy_type=policy_type or _infer_policy_type(source_name),
         owner_department=owner_department,
         effective_date=effective_date,
         version=version,
     )
     return len(chunks)
-
-
-def _require_admin_if_configured(api_key: str | None) -> None:
-    if _local_demo_mode():
-        return
-    if os.getenv("ADMIN_API_KEY"):
-        _require_admin(api_key)
-
-
-def _local_demo_mode() -> bool:
-    return os.getenv("LOCAL_DEMO_MODE", "false").strip().casefold() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-
-
-def _demo_access_allowed(api_key: str | None) -> bool:
-    if _local_demo_mode():
-        return True
-    expected = os.getenv("ADMIN_API_KEY")
-    return bool(expected and api_key and secrets.compare_digest(api_key, expected))
-
-
-def _require_admin(api_key: str | None) -> None:
-    expected = os.getenv("ADMIN_API_KEY")
-    if not expected:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Set ADMIN_API_KEY before approving sensitive agent actions.",
-        )
-    if not api_key or not secrets.compare_digest(api_key, expected):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="A valid X-Admin-Key header is required.",
-        )
 
 
 def _execute_agent_action(action: dict) -> dict:
@@ -1559,14 +1756,6 @@ def _employee_filters(request: EmployeeQueryRequest) -> dict:
         "skills": request.skills,
         "min_experience_years": request.min_experience_years,
     }
-
-
-def _can_view_sensitive_employee_data(api_key: str | None) -> bool:
-    """Keep compensation private unless a configured HR API key is supplied."""
-    expected_key = os.getenv("HR_API_KEY")
-    return bool(
-        expected_key and api_key and secrets.compare_digest(api_key, expected_key)
-    )
 
 
 def _ingest_employees(path: Path) -> int:

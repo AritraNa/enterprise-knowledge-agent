@@ -7,6 +7,7 @@ from langchain_openai import OpenAIEmbeddings
 from neo4j import GraphDatabase
 
 from app.models.employee import Employee
+from app.security.access import employee_predicate, query_parameters, current_access, record_source, record_capability
 from app.retrieval.embedding_utils import create_embeddings
 
 
@@ -60,6 +61,8 @@ class EmployeeVectorStore:
 
     def analytics(self, *, include_salary: bool = False) -> dict:
         """Return chart-ready workforce aggregates without exposing records."""
+        access = current_access.get()
+        include_salary = bool(include_salary and access and access.principal.can("view_compensation"))
         queries = {
             "departments": """
                 MATCH (employee:Employee)-[:WORKS_FOR]->(department:Department)
@@ -103,26 +106,31 @@ class EmployeeVectorStore:
         }
         with self.driver.session() as session:
             total_record = session.run(
-                "MATCH (employee:Employee) RETURN count(employee) AS total"
+                "MATCH (employee:Employee) WHERE " + employee_predicate() + " RETURN count(employee) AS total",
+                **query_parameters()
             ).single()
             result = {
                 "total_employees": int(total_record["total"]) if total_record else 0,
             }
             for name, query in queries.items():
+                lines = query.splitlines()
+                match_index = next(i for i, line in enumerate(lines) if "MATCH (employee" in line)
+                lines.insert(match_index + 1, " WHERE " + employee_predicate())
+                query = "\n".join(lines)
                 result[name] = [
                     {"label": str(row["label"]), "value": float(row["value"])}
-                    for row in session.run(query).data()
+                    for row in session.run(query, **query_parameters()).data()
                 ]
             result["salary_by_department"] = []
             if include_salary:
                 salary_rows = session.run(
                     """
                     MATCH (employee:Employee)-[:WORKS_FOR]->(department:Department)
-                    WHERE employee.salary_lpa IS NOT NULL
+                    WHERE {access_filter} AND employee.salary_lpa IS NOT NULL
                     RETURN coalesce(department.name, 'Unassigned') AS label,
                            avg(employee.salary_lpa) AS value
                     ORDER BY value DESC, label
-                    """
+                    """.replace("{access_filter}", employee_predicate()), **query_parameters()
                 ).data()
                 result["salary_by_department"] = [
                     {"label": str(row["label"]), "value": float(row["value"])}
@@ -163,13 +171,8 @@ class EmployeeVectorStore:
         candidate_limit = max(limit * 5, 25)
         vector_cypher = """
         MATCH (employee:Employee)
-        SEARCH employee IN (
-            VECTOR INDEX employee_embedding_index
-            FOR $embedding
-            LIMIT $limit
-        ) SCORE AS score
         OPTIONAL MATCH (employee)-[:WORKS_FOR]->(department:Department)
-        WITH employee, department, score
+        WITH employee, department
         WHERE ($department IS NULL OR toLower(department.name) = toLower($department))
           AND ($location IS NULL OR toLower(employee.location) = toLower($location))
           AND ($job_title IS NULL OR toLower(employee.job_title) = toLower($job_title))
@@ -177,7 +180,10 @@ class EmployeeVectorStore:
           AND (size($skills) = 0 OR ALL(skill_name IN $skills WHERE EXISTS {
               MATCH (employee)-[:HAS_SKILL]->(:Skill {normalized_name: skill_name})
           } OR skill_name IN [listed_skill IN coalesce(employee.skills, []) | toLower(listed_skill)]))
-        RETURN employee.id AS employee_id, employee.department_id AS department_id,
+        AND employee.embedding IS NOT NULL
+        WITH employee, department, vector.similarity.cosine(employee.embedding, $embedding) AS score
+        ORDER BY score DESC LIMIT $limit
+        RETURN employee.resource_id AS resource_id, coalesce(employee.public_id, employee.id) AS employee_id, employee.department_id AS department_id,
                department.name AS department, employee.location AS location,
                employee.job_title AS job_title, employee.salary AS salary,
                employee.salary_lpa AS salary_lpa, employee.skills AS skills,
@@ -196,7 +202,7 @@ class EmployeeVectorStore:
           AND (size($skills) = 0 OR ALL(skill_name IN $skills WHERE EXISTS {
               MATCH (employee)-[:HAS_SKILL]->(:Skill {normalized_name: skill_name})
           } OR skill_name IN [listed_skill IN coalesce(employee.skills, []) | toLower(listed_skill)]))
-        RETURN employee.id AS employee_id, employee.department_id AS department_id,
+        RETURN employee.resource_id AS resource_id, coalesce(employee.public_id, employee.id) AS employee_id, employee.department_id AS department_id,
                department.name AS department, employee.location AS location,
                employee.job_title AS job_title, employee.salary AS salary,
                employee.salary_lpa AS salary_lpa, employee.skills AS skills,
@@ -210,7 +216,12 @@ class EmployeeVectorStore:
         keyword_cypher = keyword_cypher.replace(
             "{experience_predicate}", experience_predicate
         )
+        vector_cypher = vector_cypher.replace("WHERE ($department", "WHERE " + employee_predicate() + " AND ($department")
+        keyword_cypher = keyword_cypher.replace("WHERE ($department", "WHERE " + employee_predicate() + " AND ($department")
+        access = current_access.get()
+        include_sensitive = bool(include_sensitive and access and access.principal.can("view_compensation"))
         parameters = {
+            **query_parameters(),
             "embedding": query_vector,
             "limit": candidate_limit,
             "search_text": self._keyword_query(query),
@@ -256,7 +267,12 @@ class EmployeeVectorStore:
             if self._matches_listed_skill(query, document):
                 score += 0.10
             results.append((document, min(score, 1.0)))
-        return sorted(results, key=lambda result: result[1], reverse=True)[:limit]
+        results = sorted(results, key=lambda result: result[1], reverse=True)[:limit]
+        for document, _ in results:
+            record_source(document.metadata.get("resource_id"))
+        if results and include_sensitive:
+            record_capability("view_compensation")
+        return results
 
     def _ensure_vector_index(self) -> None:
         query = f"""
@@ -269,6 +285,7 @@ class EmployeeVectorStore:
         """
         with self.driver.session() as session:
             session.run(query).consume()
+            session.run("CREATE INDEX employee_logical_id IF NOT EXISTS FOR (e:Employee) ON (e.logical_id)").consume()
             session.run(
                 "CREATE FULLTEXT INDEX employee_directory_fulltext IF NOT EXISTS "
                 "FOR (employee:Employee) ON EACH "
@@ -333,6 +350,7 @@ class EmployeeVectorStore:
     @staticmethod
     def _to_document(record: dict, include_sensitive: bool) -> Document:
         metadata = {
+            "resource_id": record.get("resource_id"),
             "employee_id": record["employee_id"],
             "department_id": record["department_id"],
             "department": record["department"],

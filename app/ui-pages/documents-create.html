@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="Create editable Word documents from approved templates."><title>Documents · Enterprise Knowledge Agent</title></head>
+  <body data-draft-page="documents">
+    <main class="workspace chat-page drafting-chat-page">
+      <nav class="draft-tabs" aria-label="Drafting workflows">
+        <a href="/ui/documents-create.html">Create document</a>
+        <a href="/ui/responses-draft.html">Policy response</a>
+        <a href="/ui/feedback-review.html">Feedback review</a>
+      </nav>
+      <div class="chat-room-header">
+        <div class="chat-header-copy">
+          <div class="chat-header-copy-content">
+            <div class="breadcrumbs">Drafting / Create document</div>
+            <h1>Create a document</h1>
+            <p class="lead">Describe a document to create, or tell the AI how to update a Word template.</p>
+          </div>
+        </div>
+        <div class="chat-session-actions">
+          <button id="document-new-chat" class="new-chat-button" type="button">New chat</button>
+        </div>
+      </div>
+      <div class="chat-thread draft-thread" aria-live="polite">
+        <article id="document-questions" class="chat-message chat-message-assistant draft-questions" hidden>
+          <strong>I need a few details to finish this document:</strong>
+          <ol id="document-question-list"></ol>
+          <p>Answer in the fields or in the prompt, then send again.</p>
+        </article>
+        <section id="document-result" class="chat-message chat-message-assistant result-panel draft-result" hidden>
+          <div class="result-heading">
+            <h2>Draft preview</h2>
+            <div class="result-actions">
+              <a id="document-download" class="action-link" href="#" hidden>Download DOCX</a>
+              <a id="document-feedback" class="plain-link" href="/ui/feedback-review.html" hidden>Give feedback</a>
+            </div>
+          </div>
+          <pre id="document-preview"></pre>
+          <section id="document-sources" class="draft-sources" hidden>
+            <h3>Sources considered</h3>
+            <ol id="document-source-list"></ol>
+          </section>
+        </section>
+      </div>
+      <section class="chat-composer chat-composer-centered draft-composer" aria-label="Document composer">
+        <div class="draft-composer-card">
+          <label for="draft-prompt" class="draft-prompt-label">Document request</label>
+          <div class="chat-input-row draft-prompt-row">
+            <textarea id="draft-prompt" rows="2" maxlength="5000"></textarea>
+            <label for="draft-attachment" class="attachment-button draft-attach-button" aria-label="Attach a document for this draft">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+            </label>
+            <input id="draft-attachment" class="attachment-input draft-attachment-input" type="file" accept=".pdf,.docx,.txt,.md,.html,.htm,.eml,.csv,.xlsx,.db,.sqlite,.sqlite3">
+            <button id="generate-button" class="draft-send-button" type="button" aria-label="Create draft">
+              <svg class="send-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m21 3-7.4 18-3.7-7.3L3 10.1 21 3Z"></path><path d="m9.9 13.7 4.4-4.4"></path></svg>
+            </button>
+          </div>
+          <p id="draft-attachment-status" class="draft-attachment-status" aria-live="polite"></p>
+          <label for="template-select" class="draft-template-label">DOCX template <span>(optional)</span></label>
+          <div class="draft-template-controls">
+            <div class="draft-template-picker">
+              <select id="template-select"><option value="">No template</option></select>
+            </div>
+            <details class="draft-template-upload">
+              <summary>Add a template</summary>
+              <p>Upload any DOCX as a starting point. The prompt can edit its existing text, and optional {{field}} placeholders can be filled.</p>
+              <form id="template-upload-form">
+                <label for="template-file">Word template</label>
+                <input id="template-file" type="file" accept=".docx" required>
+                <button type="submit" class="secondary-button">Upload template</button>
+              </form>
+            </details>
+          </div>
+          <p id="template-state" class="field-note draft-template-state" role="status">Loading available templates.</p>
+          <div id="template-fields" class="draft-template-fields"></div>
+          <p id="document-status" class="status-line" role="status"></p>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

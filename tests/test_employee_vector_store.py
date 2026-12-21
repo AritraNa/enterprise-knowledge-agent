@@ -1,3 +1,4 @@
+from access_fixtures import AuthenticatedTestCase
 import unittest
 
 from app.retrieval.employee_vector_store import EmployeeVectorStore
@@ -43,7 +44,7 @@ class _Driver:
         return self._session
 
 
-class EmployeeVectorStoreFallbackTests(unittest.TestCase):
+class EmployeeVectorStoreFallbackTests(AuthenticatedTestCase):
     def test_keyword_retrieval_survives_embedding_connection_failure(self):
         row = {
             "employee_id": "E-100",

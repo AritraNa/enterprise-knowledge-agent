@@ -1,3 +1,5 @@
+from app.security.access import current_access, principal
+
 import os
 import sqlite3
 from pathlib import Path
@@ -38,6 +40,10 @@ class MetricsStore:
             "CREATE INDEX IF NOT EXISTS performance_event_time "
             "ON performance_events(created_at DESC)"
         )
+        self._connection.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in self._connection.execute("PRAGMA table_info(performance_events)")}
+        if "org_id" not in columns:
+            self._connection.execute("ALTER TABLE performance_events ADD COLUMN org_id TEXT")
         self._connection.commit()
 
     def record(
@@ -55,11 +61,12 @@ class MetricsStore:
             self._connection.execute(
                 """INSERT INTO performance_events(
                     created_at, route, method, status_code, duration_ms,
-                    ttft_ms, evidence_count, error_type
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    ttft_ms, evidence_count, error_type, org_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     time(), route, method, status_code, round(duration_ms, 3),
                     ttft_ms, evidence_count, error_type,
+                    principal().org_id if current_access.get() else None,
                 ),
             )
             self._connection.commit()
@@ -67,8 +74,8 @@ class MetricsStore:
     def recent(self, limit: int = 100) -> list[dict]:
         with self._lock:
             rows = self._connection.execute(
-                "SELECT * FROM performance_events ORDER BY id DESC LIMIT ?",
-                (max(1, min(limit, 1000)),),
+                "SELECT * FROM performance_events WHERE org_id = ? ORDER BY id DESC LIMIT ?",
+                (principal().org_id, max(1, min(limit, 1000))),
             ).fetchall()
             return [dict(row) for row in rows]
 
@@ -81,16 +88,16 @@ class MetricsStore:
                     AVG(duration_ms) AS average_duration_ms,
                     AVG(ttft_ms) AS average_ttft_ms,
                     MAX(duration_ms) AS maximum_duration_ms
-                FROM performance_events WHERE created_at >= ?""",
-                (since,),
+                FROM performance_events WHERE created_at >= ? AND org_id = ?""",
+                (since, principal().org_id),
             ).fetchone()
             routes = self._connection.execute(
                 """SELECT route, COUNT(*) AS requests,
                     AVG(duration_ms) AS average_duration_ms,
                     SUM(CASE WHEN status_code >= 500 THEN 1 ELSE 0 END) AS errors
-                FROM performance_events WHERE created_at >= ?
+                FROM performance_events WHERE created_at >= ? AND org_id = ?
                 GROUP BY route ORDER BY requests DESC""",
-                (since,),
+                (since, principal().org_id),
             ).fetchall()
         result = dict(row) if row else {}
         for key in (

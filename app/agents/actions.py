@@ -1,3 +1,5 @@
+from app.security.access import scope_key, principal, source_dependencies, dependencies_readable
+
 import json
 import os
 import sqlite3
@@ -101,6 +103,12 @@ class AgentActionStore:
                 updated_at REAL NOT NULL
             )"""
         )
+        self._connection.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in self._connection.execute("PRAGMA table_info(agent_actions)")}
+        if "owner_scope" not in columns:
+            self._connection.execute("ALTER TABLE agent_actions ADD COLUMN owner_scope TEXT")
+        if "sources_json" not in columns:
+            self._connection.execute("ALTER TABLE agent_actions ADD COLUMN sources_json TEXT")
         self._connection.commit()
 
     def create(self, tool: str, arguments: dict, requested_by: str | None) -> dict:
@@ -111,10 +119,10 @@ class AgentActionStore:
         status = "pending_approval" if tool in APPROVAL_REQUIRED_TOOLS else "approved"
         with self._lock:
             self._connection.execute(
-                "INSERT INTO agent_actions VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)",
+                "INSERT INTO agent_actions VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?)",
                 (
                     action_id, tool, json.dumps(arguments), status,
-                    requested_by, now, now,
+                    principal().user_id, now, now, scope_key(), "[]",
                 ),
             )
             self._connection.commit()
@@ -123,26 +131,26 @@ class AgentActionStore:
     def get(self, action_id: str) -> dict:
         with self._lock:
             row = self._connection.execute(
-                "SELECT * FROM agent_actions WHERE id = ?", (action_id,)
+                "SELECT * FROM agent_actions WHERE id = ? AND owner_scope = ?", (action_id, scope_key())
             ).fetchone()
-        if row is None:
+        if row is None or not dependencies_readable(json.loads(row["sources_json"]) if row["sources_json"] is not None else None):
             raise KeyError(action_id)
         return self._decode(row)
 
     def list(self, limit: int = 100) -> list[dict]:
         with self._lock:
             rows = self._connection.execute(
-                "SELECT * FROM agent_actions ORDER BY created_at DESC LIMIT ?",
-                (max(1, min(limit, 500)),),
+                "SELECT * FROM agent_actions WHERE owner_scope = ? ORDER BY created_at DESC LIMIT ?",
+                (scope_key(), max(1, min(limit, 500))),
             ).fetchall()
-        return [self._decode(row) for row in rows]
+        return [self._decode(row) for row in rows if dependencies_readable(json.loads(row["sources_json"]) if row["sources_json"] is not None else None)]
 
     def approve(self, action_id: str, approved_by: str) -> dict:
         with self._lock:
             cursor = self._connection.execute(
                 """UPDATE agent_actions SET status = 'approved', approved_by = ?,
-                    updated_at = ? WHERE id = ? AND status = 'pending_approval'""",
-                (approved_by, time(), action_id),
+                    updated_at = ? WHERE id = ? AND owner_scope = ? AND status = 'pending_approval'""",
+                (principal().user_id, time(), action_id, scope_key()),
             )
             self._connection.commit()
         if cursor.rowcount != 1:
@@ -171,8 +179,8 @@ class AgentActionStore:
         with self._lock:
             self._connection.execute(
                 """UPDATE agent_actions SET status = ?, result_json = ?, error = ?,
-                    updated_at = ? WHERE id = ?""",
-                (status, result_json, error, time(), action_id),
+                    updated_at = ?, sources_json = ? WHERE id = ? AND owner_scope = ?""",
+                (status, result_json, error, time(), json.dumps(source_dependencies()), action_id, scope_key()),
             )
             self._connection.commit()
         return self.get(action_id)
@@ -180,6 +188,7 @@ class AgentActionStore:
     @staticmethod
     def _decode(row: sqlite3.Row) -> dict:
         item = dict(row)
+        item.pop("sources_json", None)
         item["arguments"] = json.loads(item.pop("arguments_json"))
         raw_result = item.pop("result_json")
         item["result"] = json.loads(raw_result) if raw_result else None

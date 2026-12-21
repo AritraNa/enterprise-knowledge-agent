@@ -6,6 +6,7 @@ import os
 from neo4j import GraphDatabase
 
 from app.retrieval.embedding_utils import create_embeddings
+from app.security.access import scope_key, require, dependencies_readable
 
 logger = logging.getLogger(__name__)
 
@@ -39,13 +40,16 @@ class FeedbackVectorStore:
         return self._embeddings
 
     def approve(self, feedback: dict, draft: dict) -> None:
+        require("review_feedback")
         vector = self.embeddings.embed_query(draft["query_text"])
         with self.driver.session() as session:
             session.run(
                 "MERGE (item:ApprovedFeedback {id: $id}) "
                 "SET item.draft_id = $draft_id, item.template_id = $template_id, "
                 "item.query_text = $query_text, item.correction = $correction, "
-                "item.reason = $reason, item.embedding = $embedding",
+                "item.reason = $reason, item.embedding = $embedding, item.owner_scope = $owner_scope, item.sources = $sources",
+                sources=draft.get("sources", []),
+                owner_scope=scope_key(),
                 id=feedback["id"], draft_id=draft["id"],
                 template_id=draft["template_id"], query_text=draft["query_text"],
                 correction=feedback["correction"], reason=feedback["reason"],
@@ -57,12 +61,14 @@ class FeedbackVectorStore:
             vector = self.embeddings.embed_query(query)
             with self.driver.session() as session:
                 rows = session.run(
-                    "CALL db.index.vector.queryNodes($index_name, $limit, $embedding) "
-                    "YIELD node, score RETURN node.id AS id, "
-                    "node.correction AS correction, node.reason AS reason, score",
-                    index_name=self.INDEX_NAME, limit=limit, embedding=vector,
+                    "MATCH (node:ApprovedFeedback) WHERE node.owner_scope = $owner_scope "
+                    "AND node.embedding IS NOT NULL "
+                    "WITH node, vector.similarity.cosine(node.embedding, $embedding) AS score "
+                    "ORDER BY score DESC LIMIT $limit RETURN node.id AS id, "
+                    "node.correction AS correction, node.reason AS reason, node.sources AS sources, score",
+                    owner_scope=scope_key(), limit=limit, embedding=vector,
                 ).data()
-            return [row for row in rows if float(row["score"]) >= 0.5]
+            return [row for row in rows if float(row["score"]) >= 0.5 and dependencies_readable(row.get("sources"))]
         except Exception as error:
             logger.warning("Approved feedback retrieval unavailable: %s", error)
             return []

@@ -1,3 +1,4 @@
+from access_fixtures import AuthenticatedTestCase
 import sqlite3
 import tempfile
 import unittest
@@ -7,7 +8,7 @@ from unittest.mock import patch
 from app.workflows.chat_sessions import ChatSessionStore
 
 
-class ChatSessionStoreTests(unittest.TestCase):
+class ChatSessionStoreTests(AuthenticatedTestCase):
     def test_document_survives_restart_and_is_removed_with_chat(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
