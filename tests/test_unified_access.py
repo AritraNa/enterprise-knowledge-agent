@@ -13,7 +13,9 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from access_fixtures import AuthenticatedTestCase
-from app.api import server
+from app.api import server, uploads as upload_config
+from app.api.resources import services
+from app.api.uploads import uploads
 from app.security.access import (
     AccessContext, Principal, current_access, readable, require_resource,
     query_parameters, validate_visibility,
@@ -127,7 +129,7 @@ class RetainedAccessTests(AuthenticatedTestCase):
 class AccessApiTests(AuthenticatedTestCase):
     def setUp(self):
         super().setUp()
-        self.metrics = patch.object(server, "_metrics", SimpleNamespace(record=Mock()))
+        self.metrics = patch.object(services, "_metrics", SimpleNamespace(record=Mock()))
         self.metrics.start(); self.addCleanup(self.metrics.stop)
         self.client = TestClient(server.app, cookies={"knowledge_session":"test-session"}, headers={"X-CSRF-Token":"test-csrf"})
         self.addCleanup(self.client.close)
@@ -173,7 +175,7 @@ class AccessApiTests(AuthenticatedTestCase):
             (root / "secret--private.txt").write_text("secret")
             (root / "legacy--legacy.txt").write_text("legacy secret")
             self.access_repository.resources["private"] = {"id":"private","org_id":"org-one","owner_id":"someone-else","visibility":"personal","active":True}
-            with patch.object(server, "POLICY_UPLOAD_DIR", root), patch.object(server, "WEB_UPLOAD_DIR", root / "web"):
+            with patch.object(upload_config, "POLICY_UPLOAD_DIR", root), patch.object(upload_config, "WEB_UPLOAD_DIR", root / "web"):
                 self.assertEqual(self.client.get("/v1/policies/uploads").json(), [])
                 for upload_id in ("private", "legacy"):
                     self.assertEqual(self.client.get(f"/v1/policies/uploads/{upload_id}/download").status_code, 404)
@@ -182,7 +184,7 @@ class AccessApiTests(AuthenticatedTestCase):
             self.assertTrue((root / "secret--private.txt").exists())
 
     def test_upload_validates_department_before_saving(self):
-        with patch.object(server, "_save_upload", Mock()) as save:
+        with patch.object(uploads, "save", Mock()) as save:
             response = self.client.post("/v1/policies/upload", files={"file":("policy.txt",b"secret")}, data={"visibility":"department","department_id":"foreign"})
         self.assertEqual(response.status_code, 422)
         save.assert_not_called()
@@ -194,7 +196,7 @@ class AccessApiTests(AuthenticatedTestCase):
             self.addCleanup(store.close)
             template = Document(); template.add_paragraph("Hello {{name}}")
             contents = io.BytesIO(); template.save(contents)
-            with patch.object(server,"_draft_store",store), patch.object(server,"TEMPLATE_UPLOAD_DIR",root / "templates"), patch.object(server,"_document_generation",DocumentGenerationWorkflow(store,root / "generated")):
+            with patch.object(services, "_draft_store",store), patch.object(upload_config, "TEMPLATE_UPLOAD_DIR",root / "templates"), patch.object(services, "_document_generation",DocumentGenerationWorkflow(store,root / "generated")):
                 uploaded = self.client.post("/v1/templates/upload",files={"file":("letter.docx",contents.getvalue())})
                 self.assertEqual(uploaded.status_code,201)
                 response = self.client.post("/v1/documents/generate/stream",json={"template_id":uploaded.json()["id"],"fields":{"name":"Alice"}})
@@ -215,7 +217,7 @@ class AccessApiTests(AuthenticatedTestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "people--sheet.xlsx").write_bytes(b"employee file")
-            with patch.object(server, "EMPLOYEE_UPLOAD_DIR", root):
+            with patch.object(upload_config, "EMPLOYEE_UPLOAD_DIR", root):
                 self.assertEqual(self.client.get("/v1/employees/uploads/sheet/download").status_code,403)
                 self.access_repository.employee_source_departments.return_value = {"engineering"}
                 self.assertEqual(self.client.get("/v1/employees/uploads/sheet/download").status_code,200)

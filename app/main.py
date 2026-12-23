@@ -20,18 +20,19 @@ def ingest(source_file: str, visibility: str = "personal", department_id: str | 
 def _ingest_authorized_file(source_file: str, collection: str, visibility: str, department_id: str | None) -> None:
     import shutil
     from uuid import uuid4
-    from app.api.server import _register_upload, _ingest_employees, _ingest_policy, _remove_upload
+    from app.api.ingestion_service import ingestion
+    from app.api.uploads import uploads
     validate_visibility(visibility, department_id)
     source = Path(source_file).resolve(strict=True)
     directory = Path("data/uploads") / collection
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{source.stem}--{uuid4().hex}{source.suffix}"
     shutil.copyfile(source, path)
-    _register_upload(path, "employees" if collection == "employees" else "document", visibility, department_id)
+    uploads.register(path, "employees" if collection == "employees" else "document", visibility, department_id)
     try:
-        count = _ingest_employees(path) if collection == "employees" else _ingest_policy(path, source.name)
+        count = ingestion.employees(path) if collection == "employees" else ingestion.policy(path, source.name)
     except Exception:
-        _remove_upload(path)
+        uploads.remove(path)
         raise
     print(f"Indexed {count} records from {source.name} ({visibility}).")
 

@@ -13,7 +13,9 @@ from openai import APITimeoutError
 import httpx
 from langchain_openai.chat_models.base import OpenAIInvalidRequestError
 
-from app.api import server
+from app.api import server, uploads as upload_config
+from app.api.resources import services
+from app.api.uploads import uploads
 from app.workflows.document_generation import DocumentGenerationWorkflow
 from app.workflows.document_drafting import DocumentDraftingWorkflow
 from app.workflows.draft_store import DraftStore
@@ -26,14 +28,12 @@ class DraftingApiTests(AuthenticatedTestCase):
         self.root = Path(self.temp.name)
         self.store = DraftStore(self.root / "state.db")
         self.patches = [
-            patch.object(server, "_draft_store", self.store),
-            patch.object(
-                server,
-                "_document_generation",
+            patch.object(services, "_draft_store", self.store),
+            patch.object(services, "_document_generation",
                 DocumentGenerationWorkflow(self.store, self.root / "generated"),
             ),
-            patch.object(server, "TEMPLATE_UPLOAD_DIR", self.root / "templates"),
-            patch.object(server, "_metrics", SimpleNamespace(record=Mock())),
+            patch.object(upload_config, "TEMPLATE_UPLOAD_DIR", self.root / "templates"),
+            patch.object(services, "_metrics", SimpleNamespace(record=Mock())),
         ]
         for item in self.patches:
             item.start()
@@ -104,7 +104,7 @@ class DraftingApiTests(AuthenticatedTestCase):
             body="Dear Jamie", citations=[], needs_review=True, stored_path=path,
         )
         workflow = SimpleNamespace(stream=Mock(return_value=iter([{"type": "done", "draft": draft}])))
-        with patch.object(server, "_document_drafting", SimpleNamespace(get=lambda: workflow)):
+        with patch.object(services, "_document_drafting", SimpleNamespace(get=lambda: workflow)):
             response = self.client.post("/v1/documents/draft/stream", data={"prompt": "Change the name"})
 
         self.assertEqual(response.status_code, 200)
@@ -133,7 +133,7 @@ class DraftingApiTests(AuthenticatedTestCase):
         workflow = DocumentDraftingWorkflow(
             self.store, self.root / "generated", Mock(), Mock(), model,
         )
-        with patch.object(server, "_document_drafting", SimpleNamespace(get=lambda: workflow)):
+        with patch.object(services, "_document_drafting", SimpleNamespace(get=lambda: workflow)):
             response = self.client.post(
                 "/v1/documents/draft/stream",
                 data={"prompt": "Change the name to Aritra", "template_id": uploaded.json()["id"]},
@@ -148,7 +148,7 @@ class DraftingApiTests(AuthenticatedTestCase):
             raise APITimeoutError(request=httpx.Request("POST", "https://example.invalid/chat"))
 
         workflow = SimpleNamespace(stream=failing_stream)
-        with patch.object(server, "_document_drafting", SimpleNamespace(get=lambda: workflow)):
+        with patch.object(services, "_document_drafting", SimpleNamespace(get=lambda: workflow)):
             response = self.client.post("/v1/documents/draft/stream", data={"prompt": "Create a letter"})
         events = [json.loads(line) for line in response.iter_lines()]
         self.assertEqual(events[-1]["type"], "error")
@@ -165,7 +165,7 @@ class DraftingApiTests(AuthenticatedTestCase):
             )
 
         workflow = SimpleNamespace(stream=failing_stream)
-        with patch.object(server, "_document_drafting", SimpleNamespace(get=lambda: workflow)):
+        with patch.object(services, "_document_drafting", SimpleNamespace(get=lambda: workflow)):
             result = self.client.post("/v1/documents/draft/stream", data={"prompt": "Create a letter"})
         events = [json.loads(line) for line in result.iter_lines()]
         self.assertEqual(events[-1]["type"], "error")
@@ -198,7 +198,7 @@ class DraftingApiTests(AuthenticatedTestCase):
                 )
             )
         )
-        with patch.object(server, "_response_drafting", workflow):
+        with patch.object(services, "_response_drafting", workflow):
             response = self.client.post(
                 "/v1/responses/draft/stream", json={"query": "query"}
             )

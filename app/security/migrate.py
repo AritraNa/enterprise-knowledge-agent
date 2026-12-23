@@ -47,11 +47,11 @@ def main() -> None:
         repository.register_resource(owner, resource_id, path=str(path), kind=COLLECTIONS[collection], visibility=args.visibility, department_id=args.department_id)
         try:
             if collection in {"policies", "websites"}:
-                from app.api.server import _ingest_policy
-                _ingest_policy(path, path.name)
+                from app.api.ingestion_service import ingestion
+                ingestion.policy(path, path.name)
             elif collection == "employees":
-                from app.api.server import _ingest_employees
-                _ingest_employees(path)
+                from app.api.ingestion_service import ingestion
+                ingestion.employees(path)
             # Existing templates retain their SQLite IDs and resolve the ACL by stored path.
         except Exception:
             repository.retire_resource(resource_id, principal().org_id)

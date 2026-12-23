@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from app.api.server import _LazyResource
+from app.api.resources import LazyResource
 from fastapi.testclient import TestClient
 from app.api import server
 
@@ -19,7 +19,7 @@ class _Resource:
 class ServerFoundationTests(unittest.TestCase):
     def test_lazy_resource_does_not_connect_until_first_use(self):
         created = []
-        resource = _LazyResource(lambda: _Resource(created))
+        resource = LazyResource(lambda: _Resource(created))
 
         self.assertEqual(created, [])
         self.assertEqual(resource.value, "ready")
