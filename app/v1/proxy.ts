@@ -49,9 +49,11 @@ export async function proxyPath(
     ) {
         const origin = request.headers.get("origin");
         let wrongOrigin = false;
-        const expectedOrigin = frontendOrigin() || request.nextUrl.origin;
+        const allowedOrigins = new Set([request.nextUrl.origin]);
+        const configuredOrigin = frontendOrigin();
+        if (configuredOrigin) allowedOrigins.add(configuredOrigin);
         try {
-            wrongOrigin = !!origin && new URL(origin).origin !== expectedOrigin;
+            wrongOrigin = !!origin && !allowedOrigins.has(new URL(origin).origin);
         } catch {
             wrongOrigin = true;
         }
