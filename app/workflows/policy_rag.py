@@ -411,6 +411,9 @@ class PolicyRAGWorkflow:
         answer = self._retry_evidence_dump(
             state["question"], evidence, state.get("history", []), answer
         )
+        answer = self._retry_code_answer(
+            state["question"], evidence, state.get("history", []), answer
+        )
         answer, chart = self._extract_bar_chart(state["question"], answer)
         answer = self._attach_missing_citations(answer, evidence)
         cited_ids = {int(value) for value in self._citation_pattern.findall(answer)}
@@ -515,6 +518,9 @@ class PolicyRAGWorkflow:
             return
 
         answer_parts: list[str] = []
+        initial_stream: list[str] = []
+        stream_released = False
+        withheld_invalid_stream = False
         first_token_at: float | None = None
         for chunk in self._model(streaming=True).stream(
             self._messages(question, state["evidence"], state.get("history", []))
@@ -525,12 +531,36 @@ class PolicyRAGWorkflow:
             answer_parts.append(content)
             if first_token_at is None:
                 first_token_at = monotonic()
-            yield {"type": "token", "content": content}
+            if not stream_released:
+                initial_stream.append(content)
+                initial_text = "".join(initial_stream)
+                if (
+                    not self._expects_code(question)
+                    and self._looks_like_code_answer(initial_text)
+                ):
+                    withheld_invalid_stream = True
+                    initial_stream.clear()
+                    break
+                if self._looks_like_evidence_dump(initial_text):
+                    withheld_invalid_stream = True
+                    initial_stream.clear()
+                    break
+                if len(initial_text) >= 80:
+                    stream_released = True
+                    yield {"type": "token", "content": initial_text}
+                    initial_stream.clear()
+            else:
+                yield {"type": "token", "content": content}
 
         answer = "".join(answer_parts).strip()
         answer = self._retry_evidence_dump(
             question, state["evidence"], state.get("history", []), answer
         )
+        answer = self._retry_code_answer(
+            question, state["evidence"], state.get("history", []), answer
+        )
+        if withheld_invalid_stream or not stream_released:
+            yield {"type": "token", "content": answer}
         answer, chart = self._extract_bar_chart(question, answer)
         answer = self._attach_missing_citations(answer, state["evidence"])
         cited_ids = {int(value) for value in self._citation_pattern.findall(answer)}
@@ -599,7 +629,8 @@ class PolicyRAGWorkflow:
     def _looks_like_evidence_dump(answer: str) -> bool:
         return bool(
             re.search(
-                r"(?im)^\s*(?:\[\d+\]|\d+)?\s*Source:\s*.+?\|\s*Section:",
+                r"(?im)^\s*(?:```[\w+-]*\s*)?(?:\[\d+\]|\d+)?\s*"
+                r"Source:\s*.+?\|\s*Section:",
                 answer,
             )
         )
@@ -629,6 +660,60 @@ class PolicyRAGWorkflow:
             return (
                 "I found relevant evidence, but could not produce a reliable "
                 "summary. Please try again."
+            )
+        return retry
+
+    @staticmethod
+    def _looks_like_code_answer(answer: str) -> bool:
+        text = answer.lstrip()
+        return bool(
+            text.startswith("```")
+            or re.match(
+                r"^(?:def\s+[a-z_]\w*\s*\(|class\s+[A-Z_]\w*\b|"
+                r"(?:from\s+\S+\s+import|import\s+\S+)|print\s*\()",
+                text,
+            )
+        )
+
+    @staticmethod
+    def _expects_code(question: str) -> bool:
+        return bool(
+            re.search(
+                r"\b(?:write|generate|create|show|provide|give|implement|debug|fix)"
+                r"\b.{0,50}\b(?:code|python|script|function|program)\b|"
+                r"\b(?:python code|code snippet|script)\b",
+                question,
+                re.I | re.S,
+            )
+        )
+
+    def _retry_code_answer(
+        self,
+        question: str,
+        evidence: list[Evidence],
+        history: list[dict[str, str]],
+        answer: str,
+    ) -> str:
+        if self._expects_code(question) or not self._looks_like_code_answer(answer):
+            return answer
+        messages = self._messages(question, evidence, history)
+        messages.extend(
+            [
+                ("assistant", answer),
+                (
+                    "human",
+                    "Your previous response was an unsolicited code block. Answer "
+                    "the current policy question directly in concise, plain natural "
+                    "language, using only the supplied evidence and citations. Do "
+                    "not include code, a function, or a Markdown code fence.",
+                ),
+            ]
+        )
+        retry = str(self._model().invoke(messages).content).strip()
+        if self._looks_like_code_answer(retry) or self._looks_like_evidence_dump(retry):
+            return (
+                "I found relevant policy evidence, but could not produce a reliable "
+                "natural-language answer. Please try again."
             )
         return retry
 
@@ -749,7 +834,10 @@ class PolicyRAGWorkflow:
                 "provided evidence. Do not add facts, advice, or sources that are "
                 "not present. If evidence does not directly answer the question, "
                 "say so. Answer in your own words; do not reproduce the evidence "
-                "blocks or their Source, Section, and Page headers. Never assign "
+                "blocks or their Source, Section, and Page headers. Do not output "
+                "code, code fences, or a script unless the user "
+                "explicitly asks for code. Answer policy questions in concise, "
+                "plain natural language. Never assign "
                 "responsibility unless the evidence explicitly "
                 "does. Focus strictly on the subject requested; do not summarize "
                 "unrelated rows merely because they share an evidence passage. For "

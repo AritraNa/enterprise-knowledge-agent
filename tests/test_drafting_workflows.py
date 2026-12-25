@@ -64,6 +64,23 @@ class DraftingWorkflowTests(AuthenticatedTestCase):
             {"reasoning": {"effort": "none"}},
         )
 
+    def test_nemotron_primary_in_fallback_array_disables_reasoning(self):
+        workflow = DocumentDraftingWorkflow(
+            self.store, self.root / "generated", Mock(), Mock()
+        )
+        environment = {
+            "CHAT_BASE_URL": "https://openrouter.ai/api/v1",
+            "CHAT_MODEL": '["nvidia/nemotron-3.5-lightning:free","other/model:free"]',
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            with patch("app.workflows.document_drafting.build_chat_model") as build_model:
+                workflow._model()
+
+        self.assertEqual(
+            build_model.call_args.kwargs["extra_body"],
+            {"reasoning": {"effort": "none"}},
+        )
+
     def test_truncated_template_edit_returns_clear_error(self):
         template_path = self.root / "template.docx"
         document = Document()

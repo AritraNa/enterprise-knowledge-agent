@@ -1,4 +1,5 @@
 """Agents API routes."""
+
 import json
 import logging
 
@@ -168,5 +169,3 @@ def _execute_agent_action(action: dict) -> dict:
     except Exception as error:
         services._agent_actions.fail(action["id"], str(error))
         raise
-
-

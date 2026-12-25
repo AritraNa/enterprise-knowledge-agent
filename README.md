@@ -215,6 +215,22 @@ The Hugging Face router only serves models backed by an inference provider.
 For other Hub repositories, including independently uploaded merged models,
 serve the repository with vLLM and use the first configuration.
 
+### OpenRouter model fallbacks
+
+For OpenRouter, `CHAT_MODEL` can be an ordered JSON array:
+
+```dotenv
+CHAT_BASE_URL=https://openrouter.ai/api/v1
+CHAT_API_KEY=your-openrouter-api-key
+CHAT_MODEL='["provider/first:free","provider/second:free"]'
+```
+
+The first entry is the primary model. OpenRouter tries later entries when an
+earlier model cannot serve the request. A single model name still works as
+before. Model fallback handles provider errors and availability; it does not
+replace an answer that completed with poor content. Choose fallback models
+that support the features your workflows use, such as streaming and tool calls.
+
 ## Next.js application
 
 ### Docker

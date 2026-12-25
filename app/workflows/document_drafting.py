@@ -14,7 +14,7 @@ from langchain_core.documents import Document as SearchDocument
 
 from app.retrieval.employee_vector_store import EmployeeVectorStore
 from app.retrieval.policy_vector_store import PolicyVectorStore
-from app.workflows.chat_model import build_chat_model
+from app.workflows.chat_model import build_chat_model, configured_chat_models
 from app.workflows.draft_store import DraftStore
 from app.workflows.document_generation import PLACEHOLDER
 
@@ -139,7 +139,7 @@ class DocumentDraftingWorkflow:
         if "openrouter.ai" in base_url.casefold():
             # Nemotron defaults to thinking even for straightforward edits.
             # Other models may require reasoning, so keep their default at low.
-            model_name = os.getenv("CHAT_MODEL", "").casefold()
+            model_name = configured_chat_models(os.getenv("CHAT_MODEL", ""))[0].casefold()
             default_effort = (
                 "none" if model_name.startswith("nvidia/nemotron-3.5-lightning")
                 else "low"
