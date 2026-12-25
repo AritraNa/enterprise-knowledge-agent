@@ -1,3 +1,4 @@
+import json
 import os
 from typing import Any
 
@@ -11,6 +12,24 @@ HUGGING_FACE_PROVIDERS = {
 }
 HUGGING_FACE_VLLM_PROVIDERS = {"vllm", "hf-vllm", "huggingface-vllm"}
 DEFAULT_HF_INFERENCE_BASE_URL = "https://router.huggingface.co/v1"
+
+
+def configured_chat_models(value: str) -> list[str]:
+    """Accept a model name or an ordered JSON array of model names."""
+    value = value.strip()
+    if not value.startswith("["):
+        return [value]
+    try:
+        models = json.loads(value)
+    except json.JSONDecodeError as error:
+        raise ValueError("CHAT_MODEL must be a model name or a JSON array") from error
+    if (
+        not isinstance(models, list)
+        or not models
+        or any(not isinstance(item, str) or not item.strip() for item in models)
+    ):
+        raise ValueError("CHAT_MODEL must be a nonempty JSON array of model names")
+    return [item.strip() for item in models]
 
 
 def build_chat_model(
@@ -62,7 +81,15 @@ def build_chat_model(
             "generating answers."
         )
 
+    models = configured_chat_models(model)
+    if len(models) > 1 and "openrouter.ai" not in base_url.casefold():
+        raise ValueError(
+            "CHAT_MODEL fallback arrays require an OpenRouter CHAT_BASE_URL"
+        )
+    model = models[0]
     request_extra_body: dict[str, Any] = dict(extra_body or {})
+    if len(models) > 1:
+        request_extra_body["models"] = models[1:]
     if adapter_path := os.getenv("CHAT_ADAPTER_PATH"):
         request_extra_body["adapters"] = adapter_path
     if "ollama" in provider:
@@ -73,7 +100,7 @@ def build_chat_model(
         model=model,
         base_url=base_url,
         api_key=api_key,
-        temperature=0,
+        temperature=0.2,
         streaming=streaming,
         timeout=(
             timeout_seconds

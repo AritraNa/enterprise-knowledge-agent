@@ -1,0 +1,12 @@
+{
+  "scanned": "2026-12-19",
+  "findings": {
+    "fonts": "Inter system stack (public/app-assets/styles.css :12)",
+    "palette": "Dark canvas with light controls and purple accents (public/app-assets/styles.css :2-10)",
+    "motion": "CSS transitions and keyframes (public/app-assets/styles.css)",
+    "spacing": "Existing app stylesheet spacing; no separate spacing library (public/app-assets/drafting.css)",
+    "framework": "Next.js app router serving shared static UI styles (app/layout.tsx, app/ui-page.tsx)"
+  },
+  "preserve": ["Inter typography", "dark canvas and light control surfaces", "existing chat composer direction"],
+  "introduce": ["contrast that matches controls to the dark drafting canvas", "chat-style template controls and spacing"]
+}

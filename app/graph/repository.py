@@ -125,6 +125,11 @@ class EmployeeRepository:
             rows.append(
                 {
                     "employee_id": employee.id,
+                    "org_id": employee.org_id, "resource_id": employee.resource_id,
+                    "public_id": employee.public_id or employee.id,
+                    "external_id": employee.employee_id,
+                    "logical_id": f"{employee.org_id}:{employee.public_id}" if employee.org_id else None,
+                    "ingested_at": job.started_at.isoformat(),
                     "name": employee.name,
                     "email": str(employee.email) if employee.email else None,
                     "department_id": employee.department_id,
@@ -154,7 +159,9 @@ class EmployeeRepository:
         WITH job
         UNWIND $rows AS row
         MERGE (employee:Employee {id: row.employee_id})
-        SET employee.employee_id = row.employee_id,
+        SET employee.org_id = row.org_id, employee.resource_id = row.resource_id,
+            employee.employee_id = row.external_id, employee.public_id = row.public_id,
+            employee.logical_id = row.logical_id, employee.ingested_at = row.ingested_at,
             employee.name = row.name, employee.email = row.email,
             employee.department_id = row.department_id,
             employee.job_title = row.job_title,
@@ -190,16 +197,15 @@ class EmployeeRepository:
             MERGE (employee)-[:HAS_SKILL]->(skill))
         """
         reporting_query = """
-        OPTIONAL MATCH (:Employee)-[relationship:REPORTS_TO]->(:Employee)
+        OPTIONAL MATCH (changed:Employee)-[relationship:REPORTS_TO]->(:Employee)
+        WHERE changed.id IN $employee_ids
         DELETE relationship
         WITH 1 AS ignored
         MATCH (employee:Employee)
-        WHERE employee.manager_id IS NOT NULL
-        MATCH (manager:Employee {
-            id: CASE WHEN employee.manager_id STARTS WITH 'emp_'
-                     THEN employee.manager_id
-                     ELSE 'emp_' + employee.manager_id END
-        })
+        WHERE employee.id IN $employee_ids AND employee.manager_id IS NOT NULL
+        MATCH (manager:Employee)
+        WHERE manager.id = employee.manager_id OR
+              (employee.org_id IS NULL AND manager.id = 'emp_' + employee.manager_id)
         MERGE (employee)-[:REPORTS_TO]->(manager)
         """
 
@@ -216,7 +222,7 @@ class EmployeeRepository:
                     job.completed_at.isoformat() if job.completed_at else None
                 ),
             ).consume()
-            transaction.run(reporting_query).consume()
+            transaction.run(reporting_query, employee_ids=[row["employee_id"] for row in rows]).consume()
 
         with self.driver.session() as session:
             session.execute_write(write_import)

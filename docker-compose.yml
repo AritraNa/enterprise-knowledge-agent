@@ -4,10 +4,15 @@ services:
   api:
     build:
       context: .
-    ports:
-      - "${API_PORT:-8000}:8000"
+      dockerfile: Dockerfile
+    command: ["uv", "run", "uvicorn", "app.api.server:app", "--host", "0.0.0.0", "--port", "8000"]
     env_file:
       - .env
+    expose:
+      - "8000"
+    # Local Next.js development connects directly to FastAPI on this port.
+    ports:
+      - "127.0.0.1:${API_DEV_PORT:-8001}:8000"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -15,6 +20,29 @@ services:
       - state:/app/data/state
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.next
+    environment:
+      # The browser uses the same-origin Next.js API. This URL is server-only.
+      # Inside Compose, use the private service DNS name rather than localhost.
+      BACKEND_PORT: http://api:8000
+      FRONTEND_PORT: ${FRONTEND_PORT:-http://localhost:8000}
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-true}
+      NODE_ENV: production
+    ports:
+      - "${WEB_PORT:-8000}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 10s
       timeout: 5s
       retries: 6

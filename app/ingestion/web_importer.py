@@ -1,4 +1,4 @@
-import hashlib
+from uuid import uuid4
 import ipaddress
 import os
 import socket
@@ -35,8 +35,7 @@ def download_public_web_page(
             raise ValueError("Website content exceeds the configured upload limit.")
 
     destination_dir.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256(final_url.encode("utf-8")).hexdigest()[:12]
-    path = destination_dir / f"website--{digest}.html"
+    path = destination_dir / f"website--{uuid4().hex}.html"
     path.write_bytes(body)
     return path, final_url
 

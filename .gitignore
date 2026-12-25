@@ -9,6 +9,10 @@ wheels/
 # Virtual environments
 .venv
 .venv/
+node_modules/
+.next/
+.turbo/
+*.tsbuildinfo
 
 .env
 
@@ -18,9 +22,11 @@ data/uploads/
 data/state/
 data/models/
 data/fine_tuning/compiled/
-
+node_modules
 
 *.py[cod]
 .DS_Store
 .pytest_cache/
 .mypy_cache/
+.hallmark/shots/
+app/web/static/.hallmark/

@@ -158,8 +158,8 @@ class EmployeeRAGWorkflow(PolicyRAGWorkflow):
         if state.get("sensitive_access_denied"):
             return {
                 "answer": (
-                    "Compensation data is restricted. An authorized HR request must "
-                    "include the configured X-API-Key header."
+                    "Compensation data is restricted. Your role needs permission "
+                    "to view compensation. Contact your organization administrator."
                 ),
                 "citations": [],
             }

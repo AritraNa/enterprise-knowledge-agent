@@ -96,6 +96,43 @@ class ChatModelConfigurationTests(unittest.TestCase):
         self.assertEqual(model.max_tokens, 768)
         self.assertEqual(model.max_retries, 0)
 
+    def test_openrouter_model_array_sets_ordered_fallbacks(self):
+        environment = {
+            "CHAT_BASE_URL": "https://openrouter.ai/api/v1",
+            "CHAT_API_KEY": "test-key",
+            "CHAT_MODEL": '["provider/first:free", "provider/second:free", "provider/third:free"]',
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            model = build_chat_model(streaming=True, extra_body={"reasoning": {"effort": "low"}})
+
+        self.assertEqual(model.model_name, "provider/first:free")
+        self.assertEqual(
+            model.extra_body,
+            {
+                "reasoning": {"effort": "low"},
+                "models": ["provider/second:free", "provider/third:free"],
+            },
+        )
+        self.assertTrue(model.streaming)
+
+    def test_model_array_requires_openrouter(self):
+        environment = {
+            "CHAT_BASE_URL": "http://model-server:8000/v1",
+            "CHAT_MODEL": '["first", "second"]',
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            with self.assertRaisesRegex(ValueError, "OpenRouter"):
+                build_chat_model()
+
+    def test_model_array_rejects_empty_entries(self):
+        environment = {
+            "CHAT_BASE_URL": "https://openrouter.ai/api/v1",
+            "CHAT_MODEL": '["first", ""]',
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            with self.assertRaisesRegex(ValueError, "nonempty JSON array"):
+                build_chat_model()
+
 
 if __name__ == "__main__":
     unittest.main()

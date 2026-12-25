@@ -9,6 +9,7 @@ from langchain_openai import OpenAIEmbeddings
 from neo4j import GraphDatabase
 
 from app.retrieval.embedding_utils import create_embeddings
+from app.security.access import query_parameters, resource_predicate, record_source
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,8 @@ class PolicyVectorStore:
         chunks: list[Document],
         *,
         source_hash: str,
+        resource_id: str | None = None,
+        org_id: str | None = None,
         policy_type: str = "General",
         owner_department: str | None = None,
         effective_date: str | None = None,
@@ -50,7 +53,7 @@ class PolicyVectorStore:
             return
 
         source_document = chunks[0].metadata["source_document"]
-        document_id = f"policy_{source_hash}"
+        document_id = f"policy_{org_id}_{resource_id}" if org_id and resource_id else f"policy_{source_hash}"
         vectors = self.embeddings.embed_documents(
             [chunk.page_content for chunk in chunks]
         )
@@ -84,6 +87,7 @@ class PolicyVectorStore:
         MERGE (document:PolicyDocument {id: $document_id})
         ON CREATE SET document.created_at = $now
         SET document.source_hash = $source_hash,
+            document.org_id = $org_id, document.resource_id = $resource_id,
             document.source_document = $source_document,
             document.policy_type = $policy_type,
             document.owner_department = $owner_department,
@@ -103,7 +107,13 @@ class PolicyVectorStore:
         MATCH (previous:PolicyDocument {
             source_document: $source_document, status: 'active'
         })
-        WHERE previous.id <> $document_id
+        MATCH (previous_acl:AccessResource {id: previous.resource_id})
+        MATCH (current_acl:AccessResource {id: $resource_id})
+        WHERE previous.id <> $document_id AND previous.org_id = $org_id
+          AND previous_acl.org_id = $org_id AND current_acl.org_id = $org_id
+          AND previous_acl.owner_id = current_acl.owner_id
+          AND previous_acl.visibility = current_acl.visibility
+          AND coalesce(previous_acl.department_id, '') = coalesce(current_acl.department_id, '')
         SET previous.status = 'superseded', previous.superseded_at = $now
         """
         now = datetime.now(UTC).isoformat()
@@ -112,7 +122,7 @@ class PolicyVectorStore:
             transaction.run(
                 document_query,
                 document_id=document_id,
-                source_hash=source_hash,
+                source_hash=source_hash, org_id=org_id, resource_id=resource_id,
                 source_document=source_document,
                 policy_type=policy_type,
                 owner_department=owner_department,
@@ -126,7 +136,7 @@ class PolicyVectorStore:
             transaction.run(chunk_query, rows=rows).consume()
             transaction.run(
                 supersede_query,
-                source_document=source_document,
+                source_document=source_document, org_id=org_id, resource_id=resource_id,
                 document_id=document_id,
                 now=now,
             ).consume()
@@ -175,18 +185,15 @@ class PolicyVectorStore:
         filters = {"status": "active", **(filters or {})}
         candidate_limit = max(limit * 5, 20)
         vector_cypher = """
-        MATCH (chunk:PolicyChunk)
-        SEARCH chunk IN (
-            VECTOR INDEX policy_chunk_embedding_index
-            FOR $embedding
-            LIMIT $limit
-        ) SCORE AS score
         MATCH (document:PolicyDocument)-[:HAS_SECTION]->(:PolicySection)-[:HAS_CHUNK]->(chunk)
         WHERE ($policy_type IS NULL OR document.policy_type = $policy_type)
           AND ($owner_department IS NULL OR document[$owner_department_key] = $owner_department)
           AND ($effective_date IS NULL OR document[$effective_date_key] = $effective_date)
           AND ($status IS NULL OR document.status = $status)
-        RETURN chunk.id AS id, chunk.content AS content,
+        AND chunk.embedding IS NOT NULL
+        WITH document, chunk, vector.similarity.cosine(chunk.embedding, $embedding) AS score
+        ORDER BY score DESC LIMIT $limit
+        RETURN document.resource_id AS resource_id, chunk.id AS id, chunk.content AS content,
                chunk.source_document AS source_document, chunk.source_id AS source_id,
                chunk.source_path AS source_path, chunk.page AS page,
                chunk.section AS section, chunk.start_index AS start_index,
@@ -203,7 +210,7 @@ class PolicyVectorStore:
           AND ($owner_department IS NULL OR document[$owner_department_key] = $owner_department)
           AND ($effective_date IS NULL OR document[$effective_date_key] = $effective_date)
           AND ($status IS NULL OR document.status = $status)
-        RETURN chunk.id AS id, chunk.content AS content,
+        RETURN document.resource_id AS resource_id, chunk.id AS id, chunk.content AS content,
                chunk.source_document AS source_document, chunk.source_id AS source_id,
                chunk.source_path AS source_path, chunk.page AS page,
                chunk.section AS section, chunk.start_index AS start_index,
@@ -211,9 +218,12 @@ class PolicyVectorStore:
                document[$owner_department_key] AS owner_department,
                document[$effective_date_key] AS effective_date, document.version AS version,
                document.status AS status, score
-        LIMIT $limit
+        ORDER BY score DESC LIMIT $limit
         """
+        vector_cypher = vector_cypher.replace("WHERE ($policy_type", "WHERE " + resource_predicate("document.resource_id") + " AND ($policy_type")
+        keyword_cypher = keyword_cypher.replace("WHERE ($policy_type", "WHERE " + resource_predicate("document.resource_id") + " AND ($policy_type")
         parameters = {
+            **query_parameters(),
             "limit": candidate_limit,
             "embedding": query_vector,
             "search_text": self._keyword_query(query),
@@ -273,8 +283,12 @@ class PolicyVectorStore:
                     )
                 },
             )
+            document.metadata["resource_id"] = record.get("resource_id")
             ranked.append((document, score))
-        return sorted(ranked, key=lambda item: item[1], reverse=True)[:limit]
+        results = sorted(ranked, key=lambda item: item[1], reverse=True)[:limit]
+        for document, _ in results:
+            record_source(document.metadata.get("resource_id"))
+        return results
 
     def _ensure_vector_index(self) -> None:
         query = f"""

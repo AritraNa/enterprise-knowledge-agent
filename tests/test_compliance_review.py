@@ -1,3 +1,4 @@
+from access_fixtures import AuthenticatedTestCase
 import json
 import unittest
 from pathlib import Path
@@ -11,7 +12,10 @@ from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 from openai import APITimeoutError
 
-from app.api import server
+from app.api import server, uploads as upload_config
+from app.api.routes import compliance as compliance_routes
+from app.api.resources import services
+from app.ingestion.document_importer import KnowledgeDocumentImporter
 from app.workflows.compliance_review import (
     ComplianceReviewWorkflow,
     EmptyComplianceResponseError,
@@ -33,7 +37,7 @@ class _VectorStore:
         return [(_document(f"{topic} governing rule", topic), 0.9)]
 
 
-class ComplianceReviewTests(unittest.TestCase):
+class ComplianceReviewTests(AuthenticatedTestCase):
     def test_workflow_streams_before_final_citations(self):
         def chunks(_messages):
             yield SimpleNamespace(content="The gap [1]", response_metadata={})
@@ -76,16 +80,15 @@ class ComplianceReviewTests(unittest.TestCase):
             root = Path(directory)
             sessions = ChatSessionStore(db_path=root / "state.db")
             with (
-                patch.dict("os.environ", {"LOCAL_DEMO_MODE": "true"}),
-                patch.object(server, "_chat_sessions", sessions),
-                patch.object(server, "_compliance_workflow", workflow),
-                patch.object(server, "COMPLIANCE_UPLOAD_DIR", root / "uploads"),
-                patch.object(server.KnowledgeDocumentImporter, "load", return_value=[
+                patch.object(services, "_chat_sessions", sessions),
+                patch.object(services, "_compliance_workflow", workflow),
+                patch.object(upload_config, "COMPLIANCE_UPLOAD_DIR", root / "uploads"),
+                patch.object(KnowledgeDocumentImporter, "load", return_value=[
                     _document("review text", "Proposal")
                 ]),
-                patch.object(server, "_metrics", SimpleNamespace(record=Mock())),
+                patch.object(services, "_metrics", SimpleNamespace(record=Mock())),
             ):
-                client = TestClient(server.app)
+                client = TestClient(server.app, cookies={"knowledge_session":"test-session"}, headers={"X-CSRF-Token":"test-csrf"})
                 response = client.post(
                     "/v1/compliance/review/stream",
                     data={"session_id": "session-one", "instructions": "Review it"},
@@ -113,15 +116,14 @@ class ComplianceReviewTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             with (
-                patch.dict("os.environ", {"LOCAL_DEMO_MODE": "true"}),
-                patch.object(server, "_compliance_workflow", SimpleNamespace(stream=stream)),
-                patch.object(server, "COMPLIANCE_UPLOAD_DIR", root / "uploads"),
-                patch.object(server.KnowledgeDocumentImporter, "load", return_value=[
+                patch.object(services, "_compliance_workflow", SimpleNamespace(stream=stream)),
+                patch.object(upload_config, "COMPLIANCE_UPLOAD_DIR", root / "uploads"),
+                patch.object(KnowledgeDocumentImporter, "load", return_value=[
                     _document("review text", "Proposal")
                 ]),
-                patch.object(server, "_metrics", SimpleNamespace(record=Mock())),
+                patch.object(services, "_metrics", SimpleNamespace(record=Mock())),
             ):
-                response = TestClient(server.app).post(
+                response = TestClient(server.app, cookies={"knowledge_session":"test-session"}, headers={"X-CSRF-Token":"test-csrf"}).post(
                     "/v1/compliance/review/stream",
                     files={"file": ("proposal.pdf", b"proposal", "application/pdf")},
                 )
@@ -139,16 +141,15 @@ class ComplianceReviewTests(unittest.TestCase):
             root = Path(directory)
             sessions = ChatSessionStore(db_path=root / "state.db")
             with (
-                patch.dict("os.environ", {"LOCAL_DEMO_MODE": "true"}),
-                patch.object(server, "_chat_sessions", sessions),
-                patch.object(server, "_compliance_workflow", workflow),
-                patch.object(server, "COMPLIANCE_UPLOAD_DIR", root / "uploads"),
-                patch.object(server.KnowledgeDocumentImporter, "load", return_value=[
+                patch.object(services, "_chat_sessions", sessions),
+                patch.object(services, "_compliance_workflow", workflow),
+                patch.object(upload_config, "COMPLIANCE_UPLOAD_DIR", root / "uploads"),
+                patch.object(KnowledgeDocumentImporter, "load", return_value=[
                     _document("review text", "Proposal")
                 ]) as load_document,
-                patch.object(server, "_metrics", SimpleNamespace(record=Mock())),
+                patch.object(services, "_metrics", SimpleNamespace(record=Mock())),
             ):
-                client = TestClient(server.app)
+                client = TestClient(server.app, cookies={"knowledge_session":"test-session"}, headers={"X-CSRF-Token":"test-csrf"})
                 first = client.post(
                     "/v1/compliance/review",
                     data={"session_id": "session-one", "instructions": "What happened?"},
@@ -189,16 +190,15 @@ class ComplianceReviewTests(unittest.TestCase):
             root = Path(directory)
             sessions = ChatSessionStore(db_path=root / "state.db")
             with (
-                patch.dict("os.environ", {"LOCAL_DEMO_MODE": "true"}),
-                patch.object(server, "_chat_sessions", sessions),
-                patch.object(server, "_compliance_workflow", workflow),
-                patch.object(server, "COMPLIANCE_UPLOAD_DIR", root / "uploads"),
-                patch.object(server.KnowledgeDocumentImporter, "load", return_value=[
+                patch.object(services, "_chat_sessions", sessions),
+                patch.object(services, "_compliance_workflow", workflow),
+                patch.object(upload_config, "COMPLIANCE_UPLOAD_DIR", root / "uploads"),
+                patch.object(KnowledgeDocumentImporter, "load", return_value=[
                     _document("review text", "Proposal")
                 ]),
-                patch.object(server, "_metrics", SimpleNamespace(record=Mock())),
+                patch.object(services, "_metrics", SimpleNamespace(record=Mock())),
             ):
-                client = TestClient(server.app)
+                client = TestClient(server.app, cookies={"knowledge_session":"test-session"}, headers={"X-CSRF-Token":"test-csrf"})
                 failed = client.post(
                     "/v1/compliance/review",
                     data={"session_id": "session-one", "instructions": "Review it"},
@@ -308,15 +308,14 @@ class ComplianceReviewTests(unittest.TestCase):
         workflow = SimpleNamespace(review=Mock(side_effect=EmptyComplianceResponseError()))
         with TemporaryDirectory() as upload_dir:
             with (
-                patch.dict("os.environ", {"LOCAL_DEMO_MODE": "true"}),
-                patch.object(server, "_compliance_workflow", workflow),
-                patch.object(server, "COMPLIANCE_UPLOAD_DIR", Path(upload_dir)),
-                patch.object(server.KnowledgeDocumentImporter, "load", return_value=[
+                patch.object(services, "_compliance_workflow", workflow),
+                patch.object(upload_config, "COMPLIANCE_UPLOAD_DIR", Path(upload_dir)),
+                patch.object(KnowledgeDocumentImporter, "load", return_value=[
                     _document("review text", "Proposal")
                 ]),
-                patch.object(server, "_metrics", SimpleNamespace(record=Mock())),
+                patch.object(services, "_metrics", SimpleNamespace(record=Mock())),
             ):
-                response = TestClient(server.app).post(
+                response = TestClient(server.app, cookies={"knowledge_session":"test-session"}, headers={"X-CSRF-Token":"test-csrf"}).post(
                     "/v1/compliance/review",
                     files={"file": ("proposal.pdf", b"placeholder", "application/pdf")},
                 )
@@ -396,15 +395,14 @@ class ComplianceReviewTests(unittest.TestCase):
         workflow = SimpleNamespace(review=Mock(side_effect=timeout))
         with TemporaryDirectory() as upload_dir:
             with (
-                patch.dict("os.environ", {"LOCAL_DEMO_MODE": "true"}),
-                patch.object(server, "_compliance_workflow", workflow),
-                patch.object(server, "COMPLIANCE_UPLOAD_DIR", Path(upload_dir)),
-                patch.object(server.KnowledgeDocumentImporter, "load", return_value=[
+                patch.object(services, "_compliance_workflow", workflow),
+                patch.object(upload_config, "COMPLIANCE_UPLOAD_DIR", Path(upload_dir)),
+                patch.object(KnowledgeDocumentImporter, "load", return_value=[
                     _document("review text", "Proposal")
                 ]),
-                patch.object(server, "_metrics", SimpleNamespace(record=Mock())),
+                patch.object(services, "_metrics", SimpleNamespace(record=Mock())),
             ):
-                response = TestClient(server.app).post(
+                response = TestClient(server.app, cookies={"knowledge_session":"test-session"}, headers={"X-CSRF-Token":"test-csrf"}).post(
                     "/v1/compliance/review",
                     files={"file": ("proposal.pdf", b"placeholder", "application/pdf")},
                 )
@@ -417,17 +415,16 @@ class ComplianceReviewTests(unittest.TestCase):
     def test_extraction_error_returns_unprocessable_content_and_removes_upload(self):
         with TemporaryDirectory() as upload_dir:
             with (
-                patch.dict("os.environ", {"LOCAL_DEMO_MODE": "true"}),
-                patch.object(server, "COMPLIANCE_UPLOAD_DIR", Path(upload_dir)),
+                patch.object(upload_config, "COMPLIANCE_UPLOAD_DIR", Path(upload_dir)),
                 patch.object(
-                    server.KnowledgeDocumentImporter,
+                    KnowledgeDocumentImporter,
                     "load",
                     side_effect=ValueError("invalid document"),
                 ),
-                patch.object(server, "_metrics", SimpleNamespace(record=Mock())),
-                patch.object(server.logger, "exception"),
+                patch.object(services, "_metrics", SimpleNamespace(record=Mock())),
+                patch.object(compliance_routes.logger, "exception"),
             ):
-                response = TestClient(server.app).post(
+                response = TestClient(server.app, cookies={"knowledge_session":"test-session"}, headers={"X-CSRF-Token":"test-csrf"}).post(
                     "/v1/compliance/review",
                     files={"file": ("proposal.pdf", b"placeholder", "application/pdf")},
                 )

@@ -1,9 +1,11 @@
 """Run employee retrieval regression cases against Neo4j."""
 
+import argparse
 import json
 from pathlib import Path
 
 from dotenv import load_dotenv
+from app.security.cli import signed_in
 
 from app.retrieval.employee_vector_store import EmployeeVectorStore
 
@@ -35,4 +37,8 @@ def evaluate(dataset_path: Path = DATASET_PATH, limit: int = 5) -> bool:
 
 if __name__ == "__main__":
     load_dotenv()
-    raise SystemExit(0 if evaluate() else 1)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--email", required=True)
+    args = parser.parse_args()
+    with signed_in(args.email):
+        raise SystemExit(0 if evaluate() else 1)

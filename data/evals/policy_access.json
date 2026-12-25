@@ -1,0 +1,12 @@
+[
+  {"name":"own department", "visibility":"department", "department_id":"engineering", "owner_id":"another-user", "org_id":"org-one", "expected":true},
+  {"name":"other department", "visibility":"department", "department_id":"finance", "owner_id":"another-user", "org_id":"org-one", "expected":false},
+  {"name":"role-granted department", "visibility":"department", "department_id":"finance", "owner_id":"another-user", "org_id":"org-one", "grants":["engineering","finance"], "expected":true},
+  {"name":"organization-wide", "visibility":"organization", "owner_id":"another-user", "org_id":"org-one", "expected":true},
+  {"name":"foreign organization", "visibility":"organization", "owner_id":"another-user", "org_id":"org-two", "expected":false},
+  {"name":"own personal document", "visibility":"personal", "owner_id":"reader", "org_id":"org-one", "expected":true},
+  {"name":"other personal document", "visibility":"personal", "owner_id":"another-user", "org_id":"org-one", "expected":false},
+  {"name":"administrator cannot read personal document", "visibility":"personal", "owner_id":"another-user", "org_id":"org-one", "admin":true, "expected":false},
+  {"name":"retired document", "visibility":"organization", "owner_id":"reader", "org_id":"org-one", "active":false, "expected":false},
+  {"name":"unclassified legacy document", "org_id":"org-one", "expected":false}
+]

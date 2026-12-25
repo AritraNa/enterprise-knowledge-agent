@@ -96,19 +96,19 @@ RAG_MIN_EMPLOYEE_SIMILARITY_SCORE=0.4
 Ingest the employee spreadsheet into Neo4j and its vector index:
 
 ```bash
-uv run python -m app.main ingest
+uv run python -m app.main --email admin@example.com ingest
 ```
 
 Search the Neo4j employee vector index:
 
 ```bash
-uv run python -m app.main search "people in Finance"
+uv run python -m app.main --email admin@example.com search "people in Finance"
 ```
 
 Limit the number of returned results when needed:
 
 ```bash
-uv run python -m app.main search "Python and Neo4j experience" --limit 3
+uv run python -m app.main --email admin@example.com search "Python and Neo4j experience" --limit 3
 ```
 
 The application sends text to the configured Ollama embedding endpoint. Ensure
@@ -128,7 +128,7 @@ Place a policy PDF anywhere in the project, for example
 `data/raw/policies/travel_reimbursement_policy.pdf`, then ingest it:
 
 ```bash
-uv run python -m app.main ingest-policy \
+uv run python -m app.main --email admin@example.com ingest-policy \
   data/raw/policies/travel_reimbursement_policy.pdf
 ```
 
@@ -152,7 +152,7 @@ active versions by default.
 Search the policy evidence:
 
 ```bash
-uv run python -m app.main search-policy "What is the travel reimbursement policy?"
+uv run python -m app.main --email admin@example.com search-policy "What is the travel reimbursement policy?"
 ```
 
 The command returns retrieved evidence with the source document, section, and
@@ -174,7 +174,7 @@ Ensure the answer endpoint and model in `CHAT_BASE_URL` and
 `CHAT_MODEL`/`HF_MODEL_ID` are available. Then run:
 
 ```bash
-uv run python -m app.main ask-policy \
+uv run python -m app.main --email admin@example.com ask-policy \
   "What are the roles and responsibilities in the CyberSafety policy?"
 ```
 
@@ -215,45 +215,144 @@ The Hugging Face router only serves models backed by an inference provider.
 For other Hub repositories, including independently uploaded merged models,
 serve the repository with vLLM and use the first configuration.
 
-## FastAPI backend
+### OpenRouter model fallbacks
+
+For OpenRouter, `CHAT_MODEL` can be an ordered JSON array:
+
+```dotenv
+CHAT_BASE_URL=https://openrouter.ai/api/v1
+CHAT_API_KEY=your-openrouter-api-key
+CHAT_MODEL='["provider/first:free","provider/second:free"]'
+```
+
+The first entry is the primary model. OpenRouter tries later entries when an
+earlier model cannot serve the request. A single model name still works as
+before. Model fallback handles provider errors and availability; it does not
+replace an answer that completed with poor content. Choose fallback models
+that support the features your workflows use, such as streaming and tool calls.
+
+## Next.js application
 
 ### Docker
 
-Docker runs the API and keeps uploaded files in a persistent named volume. It
-uses the Neo4j, embedding, and chat-model endpoints from `.env`; it does not
-create database or model-server containers. Copy the example environment file
-and replace its connection values:
+Docker runs the Next.js web/API gateway and the private Python processing API.
+Only Next.js is published on port 8000; the Python API is reachable only over
+the Compose network. Uploaded files and SQLite state remain in persistent named
+volumes. Neo4j and model endpoints are configured in `.env` and are not created
+by Compose. Copy the example environment file and replace its connection values:
 
 ```bash
 cp .env.example .env
 ```
 
-Start the API:
+Start the application:
 
 ```bash
 docker compose up -d --build
 ```
 
-The API is available at `http://localhost:8000`, the browser UI at
-`http://localhost:8000/ui/`. For services running on the Docker host (including
-Ollama), use `host.docker.internal` rather than `localhost` in `.env`. To follow
-logs, run `docker compose logs -f api`; to stop the API while retaining uploads,
-run `docker compose down`.
+The Next.js UI and public API are available at `http://localhost:8000` and
+`http://localhost:8000/v1/`. Existing UI URLs such as `/ui/policies-ask.html`
+and API documentation at `/docs` are preserved. For services running on the
+Docker host (including Ollama), use `host.docker.internal` rather than
+`localhost` in `.env`. View logs with `docker compose logs -f web api`; stop the
+services while retaining uploads with `docker compose down`.
 
-Run the API locally:
+For local development, use the API exposed by Compose at
+`http://127.0.0.1:8001`, or run the Python API separately on port 8001:
 
 ```bash
-uv run uvicorn app.api.server:app --reload
+uv run uvicorn app.api.server:app --reload --port 8001
 ```
 
-Open the generated API documentation at `http://127.0.0.1:8000/docs`.
-The same server provides a minimal browser interface at
-`http://127.0.0.1:8000/ui/`.
+In another terminal, point Next.js at it and start the web/API gateway:
 
-For a trusted single-user local demonstration, set `LOCAL_DEMO_MODE=true`.
-For any shared or network-accessible deployment, set it to `false` and send the
-configured `ADMIN_API_KEY` in the `X-Admin-Key` header for `/v1/*` requests.
-`/health` is a dependency-free liveness check; `/ready` verifies Neo4j.
+```bash
+BACKEND_PORT=http://127.0.0.1:8001 FRONTEND_PORT=http://localhost:3000 AUTH_COOKIE_SECURE=false npm run dev
+```
+
+Open `http://localhost:3000/ui/`. Set `AUTH_COOKIE_SECURE=false` only for local
+HTTP development. The Next.js `/v1/*` route handlers forward requests and
+responses to the private Python service using the server-side `BACKEND_PORT`.
+Browser requests stay same-origin at the Next.js `/v1/*` endpoints, while
+`FRONTEND_PORT` configures the expected browser origin for mutation checks.
+The routes preserve cookies and CSRF headers,
+stream multipart uploads and downloads, and pass NDJSON chunks through without
+buffering. Keep both values server-side; they are never sent to browsers.
+`/health` checks the Python service and `/ready` also verifies Neo4j.
+
+All `/v1/*` routes except login require a signed-in account. Feature-specific
+admin and HR keys are no longer accepted. `/health` remains a dependency-free
+liveness check; `/ready` verifies Neo4j.
+
+### Organization login and access
+
+Create the first organization and administrator once (password is prompted):
+
+```bash
+uv run python -m app.security.bootstrap --organization "My organization" --email admin@example.com
+```
+
+Use `/ui/login.html`, then **Settings** at the bottom of the sidebar to create
+departments, roles, and accounts. Roles grant department access and capabilities;
+users automatically retain access to their own department. Only organization
+administrators manage identity settings. Administrators can read shared documents
+in their organization but cannot read other users' personal documents.
+
+Ingestion asks for **Personal**, **Department**, or **Organization** visibility.
+Personal is the default. Shared publishing requires `upload_shared`; department
+publishing also requires access to the selected department. Document access can
+be changed in Settings. Employee imports require `manage_employees` and sheet
+department names must already exist in Settings. Employee search and analytics
+respect both the source file's visibility and the employee's department.
+Compensation and original employee spreadsheet downloads require
+`view_compensation`; a whole employee spreadsheet download also requires access
+to every department represented in that file. For repeated employee imports, the
+newest authorized record per employee is used for search and headcounts. Shared
+document deletion requires `delete_shared`.
+
+`POST /v1/auth/login` accepts `email` and `password` and sets an eight-hour
+HttpOnly, SameSite=Strict session cookie. `GET /v1/auth/me` supplies the current
+identity and CSRF token. Send that token as `X-CSRF-Token` for mutations, including
+`POST /v1/auth/logout`. The browser handles this automatically. Use HTTPS in
+shared deployments; set `AUTH_COOKIE_SECURE=false` only for local HTTP development.
+`LOCAL_DEMO_MODE` bypasses the cross-origin/Fetch Metadata mutation check for
+local demos; authentication and CSRF token checks still apply.
+
+Neo4j stores organizations, users, role grants, department relationships, sessions,
+and document access metadata. SQLite continues to store chats, drafts, feedback,
+action records, and metrics. Chats, generated drafts, feedback and action results
+are private to the creating user. Feedback approval additionally requires
+`review_feedback`, and action approval requires `approve_actions`. Private drafts
+and their feedback are not shared with another reviewer automatically.
+
+Permission changes take effect on the next request. As a conservative revocation
+policy, changing organization settings or document access invalidates retained
+chat history, generated drafts, feedback guidance, and action records for that
+organization; create a fresh result after the change. Source documents remain
+available under their current permissions. Metrics are organization-scoped.
+Retrieval applies access predicates before ranking and model context assembly;
+exact cosine scoring over authorized records avoids global top-k starvation.
+This favors access correctness over ANN performance for large collections.
+
+Existing unclassified data is hidden, including legacy SQLite conversations and
+drafts whose ownership cannot be inferred. Inventory legacy uploads first:
+
+```bash
+uv run python -m app.security.migrate --email admin@example.com
+```
+
+Then classify one explicitly identified upload and reindex it without deleting its
+file. Supply its actual owner, visibility, and department when applicable:
+
+```bash
+uv run python -m app.security.migrate --email admin@example.com \
+  --path data/uploads/policies/example--UPLOAD_ID.pdf \
+  --owner-email owner@example.com --visibility department --department-id DEPARTMENT_ID
+```
+
+Old graph records remain quarantined. Legacy chats/drafts are not automatically
+assigned to an administrator. Back up Neo4j and `data/state/agent.db` before migration.
 
 ### Policy endpoints
 
@@ -294,11 +393,39 @@ the `state` volume.
 - `/ui/observability.html` displays the persisted metrics.
 - `POST /v1/agent/actions` executes allowlisted read-only tools immediately.
   `delete_policy_upload` is recorded as `pending_approval` and executes only
-  through `POST /v1/agent/actions/{action_id}/approve` with `X-Admin-Key`.
+  through `POST /v1/agent/actions/{action_id}/approve` by an account with
+  `approve_actions` and the required document permissions.
 - `POST /v1/agent/run` lets the configured chat model select up to three
   allowlisted tools for a natural-language task, then summarizes completed
   read-only results or returns the pending approval record.
 - `GET /v1/agent/actions` provides the persistent action audit trail.
+
+### Document drafting and reviewer feedback
+
+Three independent workflows are available in the browser under **Drafting**:
+
+- **Documents:** Upload any DOCX as a starting template using
+  `POST /v1/templates/upload`. Named placeholders such as `{{client_name}}`
+  and `{{matter}}` are optional. The Drafting page accepts a prompt to create
+  a new document or edit existing template text, and optional field overrides.
+  List templates with `GET /v1/templates`, then call `POST /v1/documents/generate`
+  with `template_id` and a `fields` object. The response includes a draft ID,
+  preview, and authenticated download URL. `POST /v1/documents/generate/stream`
+  also emits NDJSON `status`, `token`, and `done` events for progressive preview.
+- **Feedback:** `POST /v1/feedback` records a correction and reason against a
+  draft. `GET /v1/feedback?status_filter=pending` lists the review queue.
+  `POST /v1/feedback/{feedback_id}/approve` indexes approved feedback in
+  Neo4j. Pending feedback does not influence generation.
+- **Policy responses:** `POST /v1/responses/draft` drafts from active policy
+  evidence and returns citations. `POST /v1/responses/draft/stream` emits
+  NDJSON `token` events as model text arrives and a final `done` event with
+  the saved draft and citations. Approved feedback may guide wording, while
+  active policies remain the source for factual claims.
+
+Templates and generated DOCX files are stored under `data/uploads/`; draft and
+review records use `APP_STATE_DB_PATH`. All outputs require human review.
+Shared template upload requires `upload_shared`; feedback approval requires
+`review_feedback` and access to the associated draft.
 
 ### Employee endpoints
 
@@ -307,14 +434,13 @@ the `state` volume.
 - `POST /v1/employees/search` and `POST /v1/employees/ask` accept optional
   `department`, `location`, `job_title`, `skills`, and `min_experience_years`
   filters in addition to `query` and `limit`.
-- Salary is intentionally excluded from ordinary retrieval and answers. Set
-  `HR_API_KEY` and provide its value in `X-API-Key` only for authorized HR
-  search responses that need salary metadata.
+- Salary is excluded from ordinary retrieval and answers unless the signed-in
+  account has the `view_compensation` capability.
 
 To upgrade employees already indexed before these fields were added:
 
 ```bash
-uv run python -m app.main migrate-employee-graph
+uv run python -m app.security.migrate --email admin@example.com
 ```
 
 For example, upload a policy:
@@ -346,7 +472,7 @@ curl -X POST http://127.0.0.1:8000/v1/policies/ask \
 Add representative questions whenever a real policy issue is found, then run:
 
 ```bash
-uv run python -m app.evaluation.policy_retrieval
+uv run python -m app.evaluation.policy_retrieval --email admin@example.com
 ```
 
 The evaluator checks that the expected policy-type filter retrieves evidence

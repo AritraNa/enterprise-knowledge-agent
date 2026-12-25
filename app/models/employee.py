@@ -3,6 +3,9 @@ from pydantic import BaseModel, EmailStr, Field
 
 class Employee(BaseModel):
     id: str
+    org_id: str | None = None
+    resource_id: str | None = None
+    public_id: str | None = None
     employee_id: str
     name: str
     email: EmailStr | None = None

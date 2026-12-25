@@ -4,10 +4,12 @@ Usage:
     uv run python -m app.evaluation.policy_retrieval
 """
 
+import argparse
 import json
 from pathlib import Path
 
 from dotenv import load_dotenv
+from app.security.cli import signed_in
 
 from app.retrieval.policy_vector_store import PolicyVectorStore
 
@@ -55,4 +57,8 @@ def evaluate(dataset_path: Path = DATASET_PATH, limit: int = 3) -> bool:
 
 if __name__ == "__main__":
     load_dotenv()
-    raise SystemExit(0 if evaluate() else 1)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--email", required=True)
+    args = parser.parse_args()
+    with signed_in(args.email):
+        raise SystemExit(0 if evaluate() else 1)

@@ -1,3 +1,5 @@
+from app.security.access import scope_key, source_dependencies, dependencies_readable
+
 import json
 import logging
 import os
@@ -63,11 +65,14 @@ class ChatSessionStore:
                 PRIMARY KEY (collection, session_id)
             )"""
         )
+        self._connection.execute("BEGIN IMMEDIATE")
         columns = {
             row["name"] for row in self._connection.execute("PRAGMA table_info(chat_turns)")
         }
         if "response_json" not in columns:
             self._connection.execute("ALTER TABLE chat_turns ADD COLUMN response_json TEXT")
+        if "sources_json" not in columns:
+            self._connection.execute("ALTER TABLE chat_turns ADD COLUMN sources_json TEXT")
         self._connection.commit()
 
     def history(self, collection: str, session_id: str) -> list[dict[str, str]]:
@@ -78,12 +83,13 @@ class ChatSessionStore:
 
     def turns(self, collection: str, session_id: str) -> list[dict[str, Any]]:
         """Return answer presentation data alongside conversation text."""
+        collection = scope_key() + ":" + collection
         with self._lock:
             self._prune()
             now = time()
             rows = self._connection.execute(
                 """
-                SELECT id, user_message, assistant_message, response_json FROM chat_turns
+                SELECT id, user_message, assistant_message, response_json, sources_json FROM chat_turns
                 WHERE collection = ? AND session_id = ?
                 ORDER BY id DESC LIMIT ?
                 """,
@@ -98,6 +104,9 @@ class ChatSessionStore:
                 self._connection.commit()
             turns = []
             for row in reversed(rows):
+                sources = json.loads(row["sources_json"]) if row["sources_json"] is not None else None
+                if not dependencies_readable(sources):
+                    continue
                 response = json.loads(row["response_json"]) if row["response_json"] else {}
                 turns.append(
                     {
@@ -118,17 +127,19 @@ class ChatSessionStore:
         assistant_message: str,
         response: dict[str, Any] | None = None,
     ) -> None:
+        collection = scope_key() + ":" + collection
         with self._lock:
             self._prune()
             now = time()
             self._connection.execute(
                 """INSERT INTO chat_turns(
                     collection, session_id, user_message, assistant_message,
-                    created_at, last_used_at, response_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    created_at, last_used_at, response_json, sources_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     collection, session_id, user_message, assistant_message,
                     now, now, json.dumps(response) if response is not None else None,
+                    json.dumps(source_dependencies()),
                 ),
             )
             self._connection.execute(
@@ -143,6 +154,7 @@ class ChatSessionStore:
             self._connection.commit()
 
     def clear(self, collection: str, session_id: str) -> bool:
+        collection = scope_key() + ":" + collection
         with self._lock:
             document = self._connection.execute(
                 "SELECT stored_path FROM session_documents "
@@ -164,6 +176,7 @@ class ChatSessionStore:
 
     def document(self, collection: str, session_id: str) -> dict[str, str] | None:
         """Return the retained upload, refreshing its session lifetime."""
+        collection = scope_key() + ":" + collection
         with self._lock:
             self._prune()
             row = self._connection.execute(
@@ -193,6 +206,7 @@ class ChatSessionStore:
         self, collection: str, session_id: str, stored_path: Path, original_name: str
     ) -> None:
         """Attach a successfully extracted upload to a session."""
+        collection = scope_key() + ":" + collection
         with self._lock:
             self._prune()
             previous = self._connection.execute(

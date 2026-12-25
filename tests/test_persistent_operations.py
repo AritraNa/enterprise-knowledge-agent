@@ -1,3 +1,4 @@
+from access_fixtures import AuthenticatedTestCase
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,7 +8,7 @@ from app.observability.metrics import MetricsStore
 from app.workflows.chat_sessions import ChatSessionStore
 
 
-class PersistentOperationsTests(unittest.TestCase):
+class PersistentOperationsTests(AuthenticatedTestCase):
     def test_chat_history_survives_store_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.db"

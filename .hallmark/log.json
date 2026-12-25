@@ -1,0 +1,29 @@
+[
+ {
+  "scope": "app",
+  "shape": "app screen",
+  "theme": "blueprint",
+  "axes": "mid/geometric-sans/neutral",
+  "nav": "compact workbar",
+  "signature": "chat composer with drafting controls",
+  "sections": "request composer, template controls, preview",
+  "prompt": "Polish the create document screen to fit the existing app and chat UI",
+  "fingerprint": "enterprise-drafting-blueprint-v1-polish",
+  "date": "2026-12-19",
+  "mode": "redesign",
+  "depth": "polish"
+ },
+ {
+  "scope": "app",
+  "shape": "app screen",
+  "theme": "blueprint",
+  "axes": "mid/geometric-sans/neutral",
+  "nav": "compact workbar",
+  "signature": "editable draft and source register",
+  "sections": "documents, policy responses, feedback",
+  "prompt": "Enterprise knowledge agent three separate drafting workflows",
+  "fingerprint": "enterprise-drafting-blueprint-v1",
+  "date": "2026-12-14",
+  "mode": "build"
+ }
+]
