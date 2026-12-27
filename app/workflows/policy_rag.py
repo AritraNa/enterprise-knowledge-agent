@@ -845,8 +845,14 @@ class PolicyRAGWorkflow:
                 "replacement, inspection, specification, and caution details. Do "
                 "not convert a table marker into a frequency unless the evidence or "
                 "its readable table interpretation explicitly supports it. Cite "
-                "every factual statement as [1] or [1][2]. Use short sentences "
-                "and place each citation immediately after its statement.",
+                "every factual statement as [1] or [1][2]. Prefer short paragraphs "
+                "over bullet points; do not turn the whole answer into a bullet list "
+                "unless the user asks for one or the information is inherently a "
+                "list or table. For each distinct topic, begin the paragraph with a "
+                "bold Markdown topic prefix followed by a colon, such as "
+                "**Eligibility:** or **Timing:**, then continue the sentence naturally. "
+                "Do not put every sentence on its own bullet. Place each citation "
+                "immediately after its statement.",
             ),
         ]
         for turn in (history or [])[-3:]:
