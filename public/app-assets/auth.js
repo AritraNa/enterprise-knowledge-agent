@@ -127,6 +127,15 @@
       const form = document.querySelector("#login-form");
       const email = form.elements.email;
       const password = form.elements.password;
+      const passwordToggle = document.querySelector("#login-password-toggle");
+      passwordToggle?.addEventListener("click", () => {
+        const visible = password.type === "password";
+        password.type = visible ? "text" : "password";
+        const label = visible ? "Hide password" : "Show password";
+        passwordToggle.setAttribute("aria-label", label);
+        passwordToggle.title = label;
+        passwordToggle.setAttribute("aria-pressed", String(visible));
+      });
       const status = document.querySelector("#login-status");
       const emailError = document.querySelector("#login-email-error");
       const passwordError = document.querySelector("#login-password-error");

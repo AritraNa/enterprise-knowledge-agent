@@ -766,6 +766,8 @@ h1 { color: #f1edf5; font-size: clamp(2.2rem, 4.7vw, 4.45rem); line-height: .99;
   box-shadow: inset 2px 3px 8px rgba(23, 32, 56, .08);
 }
 .uiverse-login-icon { flex: 0 0 1.3em; width: 1.3em; height: 1.3em; fill: #4355c7; }
+.uiverse-login-password-wrap { position: relative; }
+.uiverse-login-password-wrap .uiverse-login-field { padding-right: 3.5em; }
 .uiverse-login-field .uiverse-login-input {
   width: 100%;
   padding: 0;
@@ -777,6 +779,11 @@ h1 { color: #f1edf5; font-size: clamp(2.2rem, 4.7vw, 4.45rem); line-height: .99;
 }
 .uiverse-login-field .uiverse-login-input:focus { border: 0; box-shadow: none; }
 .uiverse-login-field .uiverse-login-input::placeholder { color: #a7a7a7; }
+.uiverse-login-toggle { position: absolute; top: 50%; right: .6em; display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; margin: 0; padding: 0; color: #667085; background: transparent; border: 0; border-radius: 6px; cursor: pointer; transform: translateY(-50%); }
+.uiverse-login-toggle:hover { color: #26324a; background: transparent; }
+.uiverse-login-toggle svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
+.uiverse-login-eye-hide, .uiverse-login-toggle[aria-pressed="true"] .uiverse-login-eye-show { display: none; }
+.uiverse-login-toggle[aria-pressed="true"] .uiverse-login-eye-hide { display: block; }
 .uiverse-login-submit {
   margin: 1.5em 0 .5em;
   padding: .65em 1.1em;

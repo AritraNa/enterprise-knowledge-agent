@@ -24,10 +24,16 @@
                     <input id="login-email" class="uiverse-login-input" name="email" type="email" placeholder="Work email" autocomplete="username" aria-label="Work email" aria-describedby="login-email-error" required />
                 </label>
                 <p id="login-email-error" class="login-field-error" aria-live="polite"></p>
-                <label class="uiverse-login-field" for="login-password">
-                    <svg class="uiverse-login-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1a2 2 0 0 1 2 2v4H6V3a2 2 0 0 1 2-2zm3 6V3a3 3 0 0 0-6 0v4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2z" /></svg>
-                    <input id="login-password" class="uiverse-login-input" name="password" type="password" placeholder="Password" autocomplete="current-password" aria-label="Password" aria-describedby="login-password-error" required />
-                </label>
+                <div class="uiverse-login-password-wrap">
+                    <label class="uiverse-login-field" for="login-password">
+                        <svg class="uiverse-login-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1a2 2 0 0 1 2 2v4H6V3a2 2 0 0 1 2-2zm3 6V3a3 3 0 0 0-6 0v4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2z" /></svg>
+                        <input id="login-password" class="uiverse-login-input" name="password" type="password" placeholder="Password" autocomplete="current-password" aria-label="Password" aria-describedby="login-password-error" required />
+                    </label>
+                    <button id="login-password-toggle" class="uiverse-login-toggle" type="button" aria-controls="login-password" aria-pressed="false" aria-label="Show password" title="Show password">
+                        <svg class="uiverse-login-eye-show" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z" /><circle cx="12" cy="12" r="3" /></svg>
+                        <svg class="uiverse-login-eye-hide" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18M9.9 5.2A11.4 11.4 0 0 1 12 5c6.5 0 10 7 10 7a14.6 14.6 0 0 1-4 4.6M6.3 6.3C3.5 8 2 12 2 12s3.5 7 10 7c1.3 0 2.5-.3 3.6-.8M10 10a2.8 2.8 0 0 0 4 4" /></svg>
+                    </button>
+                </div>
                 <p id="login-password-error" class="login-field-error" aria-live="polite"></p>
                 <button class="uiverse-login-submit" type="submit">Login</button>
                 <p id="login-status" class="uiverse-login-status" role="alert" aria-live="polite"></p>
