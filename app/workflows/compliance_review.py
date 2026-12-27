@@ -399,7 +399,7 @@ support a conclusion, explicitly say that it needs human review.""",
     def _format_comparison_packets(
         chunks: list[Document], evidence: list[ComplianceEvidence]
     ) -> str:
-        """Keep uploaded excerpts adjacent to policy evidence within a safe context budget."""
+        """Keep uploaded excerpts adjacent to complete retrieved policy chunks."""
         parts: list[str] = []
         for packet_number, chunk in enumerate(chunks, start=1):
             policies = [
@@ -414,7 +414,7 @@ support a conclusion, explicitly say that it needs human review.""",
                     location += f" | page {item['page']}"
                 policy_parts.append(
                     f"Policy [{item['citation_id']}] — {location}\n"
-                    f"{item['content'][:400]}"
+                    f"{item['content']}"
                 )
             policy_text = "\n\n".join(policy_parts)
             uploaded_location = (

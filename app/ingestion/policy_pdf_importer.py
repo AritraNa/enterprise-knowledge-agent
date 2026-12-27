@@ -6,6 +6,8 @@ from langchain_community.document_loaders import PyPDFLoader
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
+from app.ingestion.table_chunker import _columns, split_sections
+
 
 DEFAULT_CHUNK_SIZE = 1_000
 DEFAULT_CHUNK_OVERLAP = 150
@@ -39,7 +41,9 @@ def _normalize_page_text(text: str) -> str:
     normalized_lines = []
     for line in text.splitlines():
         indentation = line[: len(line) - len(line.lstrip())]
-        content = re.sub(r"\s+", " ", line.strip())
+        content = line.strip()
+        if _columns(content) is None:
+            content = re.sub(r"\s+", " ", content)
         normalized_lines.append(f"{indentation}{content}" if content else "")
     return "\n".join(normalized_lines)
 
@@ -60,6 +64,7 @@ class PolicyPDFImporter:
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
     ):
+        self.chunk_size = chunk_size
         self.splitter = RecursiveCharacterTextSplitter(
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
@@ -80,7 +85,7 @@ class PolicyPDFImporter:
         section_documents = self._separate_sections(
             pages, pdf_path, source_name or pdf_path.name
         )
-        chunks = self.splitter.split_documents(section_documents)
+        chunks = split_sections(section_documents, self.splitter, self.chunk_size)
 
         for chunk_number, chunk in enumerate(chunks, start=1):
             chunk.metadata["chunk_number"] = chunk_number
@@ -149,8 +154,21 @@ class PolicyPDFImporter:
                         )
                     )
 
-            for line in page_text.splitlines():
-                if _is_heading(line):
+            page_lines = page_text.splitlines()
+            for index, line in enumerate(page_lines):
+                columns = _columns(line.strip())
+                next_columns = (
+                    _columns(page_lines[index + 1].strip())
+                    if index + 1 < len(page_lines) else None
+                )
+                previous_columns = (
+                    _columns(page_lines[index - 1].strip()) if index else None
+                )
+                is_table_row = columns is not None and (
+                    (next_columns is not None and columns[0] == next_columns[0])
+                    or (previous_columns is not None and columns[0] == previous_columns[0])
+                )
+                if _is_heading(line) and not is_table_row:
                     add_section()
                     lines = [line.strip()]
                     section = line.strip()

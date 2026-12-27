@@ -9,11 +9,14 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup
 from docx import Document as WordDocument
+from docx.oxml.ns import qn
+from docx.text.paragraph import Paragraph
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from openpyxl import load_workbook
 
 from app.ingestion.policy_pdf_importer import PolicyPDFImporter
+from app.ingestion.table_chunker import split_sections
 
 
 SUPPORTED_DOCUMENT_EXTENSIONS = {
@@ -32,11 +35,19 @@ SUPPORTED_DOCUMENT_EXTENSIONS = {
 }
 
 
+def _table_row(values: list[object] | tuple[object, ...]) -> str:
+    return " | ".join(
+        " ".join(str(value).split()) if value is not None else ""
+        for value in values
+    )
+
+
 class KnowledgeDocumentImporter:
     """Convert common enterprise files into source-preserving RAG chunks."""
 
     def __init__(self, chunk_size: int = 1_000, chunk_overlap: int = 150) -> None:
         self.chunk_size = chunk_size
+        self.chunk_overlap = chunk_overlap
         self.splitter = RecursiveCharacterTextSplitter(
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
@@ -49,7 +60,9 @@ class KnowledgeDocumentImporter:
         if suffix not in SUPPORTED_DOCUMENT_EXTENSIONS:
             raise ValueError(f"Unsupported document type: {suffix}")
         if suffix == ".pdf":
-            return PolicyPDFImporter().load(source_path, source_name=source_name)
+            return PolicyPDFImporter(self.chunk_size, self.chunk_overlap).load(
+                source_path, source_name=source_name
+            )
 
         display_name = source_name or source_path.name
         if suffix == ".docx":
@@ -68,9 +81,7 @@ class KnowledgeDocumentImporter:
             text = source_path.read_text(encoding="utf-8", errors="replace")
             sections = [self._document(text, source_path, display_name, "Document", 1)]
 
-        chunks = self.splitter.split_documents(
-            [section for section in sections if section.page_content.strip()]
-        )
+        chunks = split_sections(sections, self.splitter, self.chunk_size)
         for number, chunk in enumerate(chunks, start=1):
             if suffix == ".docx" and not chunk.page_content.startswith(
                 chunk.metadata["section"]
@@ -143,13 +154,28 @@ class KnowledgeDocumentImporter:
                 section_heading = block_heading
                 section_lines = block_lines
         flush_section()
+        table_headings: list[str] = []
+        nearby_heading = ""
+        for element in document.element.body.iterchildren():
+            if element.tag == qn("w:p"):
+                paragraph = Paragraph(element, document)
+                title = paragraph.text.strip()
+                style = paragraph.style.name if paragraph.style else ""
+                if title and (style.startswith("Heading") or (
+                    len(title) <= 120 and not title.endswith((".", ";", ","))
+                )):
+                    nearby_heading = title
+            elif element.tag == qn("w:tbl"):
+                table_headings.append(nearby_heading)
+
         for table_number, table in enumerate(document.tables, start=1):
-            rows = [" | ".join(cell.text.strip() for cell in row.cells) for row in table.rows]
-            sections.append(
-                self._document(
-                    "\n".join(rows), path, source_name, f"Table {table_number}", 0
-                )
+            rows = [_table_row([cell.text for cell in row.cells]) for row in table.rows]
+            table_section = self._document(
+                "\n".join(rows), path, source_name,
+                table_headings[table_number - 1] or f"Table {table_number}", 0,
             )
+            table_section.metadata["table"] = True
+            sections.append(table_section)
         return sections
 
     def _html_sections(self, path: Path, source_name: str) -> list[Document]:
@@ -184,8 +210,10 @@ class KnowledgeDocumentImporter:
         max_rows = int(os.getenv("DOCUMENT_MAX_TABULAR_ROWS", "5000"))
         with path.open(encoding="utf-8-sig", errors="replace", newline="") as stream:
             rows = list(islice(csv.reader(stream), max_rows))
-        text = "\n".join(" | ".join(str(value) for value in row) for row in rows)
-        return [self._document(text, path, source_name, "CSV data", 1)]
+        text = "\n".join(_table_row(row) for row in rows)
+        section = self._document(text, path, source_name, "CSV data", 1)
+        section.metadata["table"] = True
+        return [section]
 
     def _workbook_sections(self, path: Path, source_name: str) -> list[Document]:
         max_rows = int(os.getenv("DOCUMENT_MAX_TABULAR_ROWS", "5000"))
@@ -194,14 +222,14 @@ class KnowledgeDocumentImporter:
         try:
             for sheet in workbook.worksheets:
                 lines = [
-                    " | ".join("" if value is None else str(value) for value in row)
+                    _table_row(row)
                     for row in sheet.iter_rows(values_only=True, max_row=max_rows)
                 ]
-                sections.append(
-                    self._document(
-                        "\n".join(lines), path, source_name, f"Worksheet: {sheet.title}", 1
-                    )
+                section = self._document(
+                    "\n".join(lines), path, source_name, f"Worksheet: {sheet.title}", 1
                 )
+                section.metadata["table"] = True
+                sections.append(section)
         finally:
             workbook.close()
         return sections
@@ -219,16 +247,16 @@ class KnowledgeDocumentImporter:
                 quoted = '"' + str(table_name).replace('"', '""') + '"'
                 cursor = connection.execute(f"SELECT * FROM {quoted} LIMIT ?", (max_rows,))
                 columns = [description[0] for description in cursor.description or []]
-                lines = [" | ".join(columns)]
+                lines = [_table_row(columns)]
                 lines.extend(
-                    " | ".join("" if value is None else str(value) for value in row)
+                    _table_row(row)
                     for row in cursor.fetchall()
                 )
-                sections.append(
-                    self._document(
-                        "\n".join(lines), path, source_name, f"Database table: {table_name}", 1
-                    )
+                section = self._document(
+                    "\n".join(lines), path, source_name, f"Database table: {table_name}", 1
                 )
+                section.metadata["table"] = True
+                sections.append(section)
         finally:
             connection.close()
         return sections

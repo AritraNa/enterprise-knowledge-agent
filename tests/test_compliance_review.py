@@ -369,7 +369,7 @@ class ComplianceReviewTests(AuthenticatedTestCase):
         self.assertEqual(sampled[0], candidates[0])
         self.assertEqual(sampled[-1], candidates[-1])
 
-    def test_comparison_packet_keeps_prompt_bounded(self):
+    def test_comparison_packet_keeps_full_policy_chunk(self):
         workflow = ComplianceReviewWorkflow(vector_store=_VectorStore())
         candidates = [_document("a" * 1000, "Proposal")]
         evidence = [{
@@ -386,8 +386,7 @@ class ComplianceReviewTests(AuthenticatedTestCase):
 
         self.assertIn("a" * 500, packet)
         self.assertNotIn("a" * 501, packet)
-        self.assertIn("b" * 400, packet)
-        self.assertNotIn("b" * 401, packet)
+        self.assertIn("b" * 1000, packet)
 
     def test_model_timeout_returns_gateway_timeout_and_removes_upload(self):
         request = httpx.Request("POST", "http://model.local/v1/chat/completions")

@@ -143,6 +143,46 @@ def list_policy_uploads() -> list[UploadedFile]:
     ) + uploads.list(upload_config.WEB_UPLOAD_DIR, {".html"})
 
 
+@router.post("/v1/policies/uploads/{upload_id}/reindex", response_model=IngestResponse)
+async def reindex_policy_upload(upload_id: str) -> IngestResponse:
+    require_resource(upload_id, delete=True)
+    stored_path = uploads.find_policy(upload_id)
+    if stored_path is None:
+        raise HTTPException(status_code=404, detail="Policy upload not found.")
+    metadata = await run_in_threadpool(
+        services._policy_vector_store.source_metadata,
+        upload_id,
+        principal().org_id,
+        str(stored_path.resolve()),
+    )
+    metadata = metadata or {}
+    source_name = metadata.get("source_document") or stored_path.stem.rsplit("--", 1)[0] + stored_path.suffix
+    try:
+        records_indexed = await run_in_threadpool(
+            ingestion.policy,
+            stored_path,
+            source_name,
+            metadata.get("policy_type"),
+            metadata.get("owner_department"),
+            metadata.get("effective_date"),
+            metadata.get("version"),
+        )
+    except Exception as error:
+        logger.exception("Policy reindex failed for upload %s", upload_id)
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Unable to reindex the knowledge document.",
+        ) from error
+    return IngestResponse(
+        collection="policies",
+        filename=source_name,
+        display_name=stored_path.name,
+        upload_id=upload_id,
+        stored_path=str(stored_path),
+        records_indexed=records_indexed,
+    )
+
+
 @router.delete("/v1/policies/uploads/{upload_id}", response_model=DeletePolicyResponse)
 def delete_policy_upload(upload_id: str) -> DeletePolicyResponse:
     """Delete the stored PDF and its PolicyDocument graph, sections, and chunks."""

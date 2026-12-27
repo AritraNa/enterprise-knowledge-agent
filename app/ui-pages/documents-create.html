@@ -43,17 +43,7 @@
       </div>
       <section class="chat-composer chat-composer-centered draft-composer" aria-label="Document composer">
         <div class="draft-composer-card">
-          <label for="draft-prompt" class="draft-prompt-label">Document request</label>
-          <div class="chat-input-row draft-prompt-row">
-            <textarea id="draft-prompt" rows="2" maxlength="5000"></textarea>
-            <label for="draft-attachment" class="attachment-button draft-attach-button" aria-label="Attach a document for this draft">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
-            </label>
-            <input id="draft-attachment" class="attachment-input draft-attachment-input" type="file" accept=".pdf,.docx,.txt,.md,.html,.htm,.eml,.csv,.xlsx,.db,.sqlite,.sqlite3">
-            <button id="generate-button" class="draft-send-button" type="button" aria-label="Create draft">
-              <svg class="send-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m21 3-7.4 18-3.7-7.3L3 10.1 21 3Z"></path><path d="m9.9 13.7 4.4-4.4"></path></svg>
-            </button>
-          </div>
+          <!-- chat-composer-input -->
           <p id="draft-attachment-status" class="draft-attachment-status" aria-live="polite"></p>
           <label for="template-select" class="draft-template-label">DOCX template <span>(optional)</span></label>
           <div class="draft-template-controls">

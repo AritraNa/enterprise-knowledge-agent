@@ -36,6 +36,33 @@ class PolicyVectorStore:
             self._embeddings = create_embeddings()
         return self._embeddings
 
+    def source_metadata(
+        self, resource_id: str, org_id: str, source_path: str
+    ) -> dict | None:
+        query = """
+        MATCH (document:PolicyDocument)
+        WHERE (document.resource_id = $resource_id AND document.org_id = $org_id)
+           OR ((document.resource_id IS NULL OR document.resource_id = $resource_id)
+               AND (document.org_id IS NULL OR document.org_id = $org_id)
+               AND EXISTS {
+                   MATCH (document)-[:HAS_SECTION]->(:PolicySection)-[:HAS_CHUNK]->(chunk:PolicyChunk)
+                   WHERE chunk.source_path = $source_path
+               })
+        RETURN document.source_document AS source_document,
+               document.policy_type AS policy_type,
+               document.owner_department AS owner_department,
+               document.effective_date AS effective_date,
+               document.version AS version
+        ORDER BY CASE WHEN document.resource_id = $resource_id
+                          AND document.org_id = $org_id THEN 0 ELSE 1 END
+        LIMIT 1
+        """
+        with self.driver.session() as session:
+            record = session.run(
+                query, resource_id=resource_id, org_id=org_id, source_path=source_path
+            ).single()
+        return dict(record) if record else None
+
     def replace_source(
         self,
         chunks: list[Document],

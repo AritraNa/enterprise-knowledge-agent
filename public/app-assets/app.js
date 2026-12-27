@@ -67,6 +67,187 @@ function setupSidebar() {
 
 setupSidebar();
 
+class CitationTooltip {
+  constructor() {
+    this.anchor = null;
+    this.hideTimer = null;
+    this.text = null;
+    this.headingText = null;
+    this.expanded = false;
+    this.element = document.createElement("div");
+    this.element.className = "citation-tooltip";
+    this.element.id = "citation-tooltip";
+    this.element.setAttribute("role", "tooltip");
+    this.element.setAttribute("aria-label", "Citation preview");
+    this.element.hidden = true;
+    this.toggle = document.createElement("button");
+    this.toggle.type = "button";
+    this.toggle.className = "citation-tooltip-toggle";
+    for (const [name, pathData] of [
+      ["expand", "M9 4H4v5 M4 4l6 6 M15 20h5v-5 M20 20l-6-6"],
+      ["compact", "M4 10h6V4 M10 10L4 4 M20 14h-6v6 M14 14l6 6"],
+    ]) {
+      const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      icon.classList.add(`citation-tooltip-icon-${name}`);
+      icon.setAttribute("viewBox", "0 0 24 24");
+      icon.setAttribute("aria-hidden", "true");
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", pathData);
+      icon.append(path);
+      this.toggle.append(icon);
+    }
+    this.updateToggle();
+    this.toggle.hidden = true;
+    this.heading = document.createElement("strong");
+    this.heading.className = "citation-tooltip-heading";
+    this.header = document.createElement("div");
+    this.header.className = "citation-tooltip-header";
+    this.header.append(this.heading, this.toggle);
+    this.content = document.createElement("div");
+    this.content.className = "citation-tooltip-content";
+    this.element.append(this.header, this.content);
+    document.body.append(this.element);
+    this.toggle.addEventListener("click", () => {
+      this.expanded = !this.expanded;
+      this.element.classList.toggle("is-expanded", this.expanded);
+      this.element.setAttribute("role", this.expanded ? "dialog" : "tooltip");
+      this.updateToggle();
+      this.cancelHide();
+      this.updateLayout();
+    });
+    this.element.addEventListener("pointerenter", () => this.cancelHide());
+    this.element.addEventListener("pointerleave", () => this.scheduleHide());
+    this.element.addEventListener("focusin", () => this.cancelHide());
+    this.element.addEventListener("focusout", (event) => {
+      if (!this.element.contains(event.relatedTarget) && !this.element.matches(":hover")) {
+        this.scheduleHide();
+      }
+    });
+    document.addEventListener("pointerover", (event) => {
+      const citation = this.getCitation(event.target);
+      if (citation) this.show(citation);
+    });
+    document.addEventListener("pointerout", (event) => {
+      const citation = this.getCitation(event.target);
+      if (citation && !citation.contains(event.relatedTarget)
+        && !this.element.contains(event.relatedTarget)) this.scheduleHide();
+    });
+    document.addEventListener("focusin", (event) => {
+      const citation = this.getCitation(event.target);
+      if (citation) this.show(citation);
+    });
+    document.addEventListener("focusout", (event) => {
+      const citation = this.getCitation(event.target);
+      if (citation && !citation.contains(event.relatedTarget)
+        && !this.element.contains(event.relatedTarget)
+        && !this.element.matches(":hover")) this.scheduleHide();
+    });
+    document.addEventListener("pointerdown", (event) => {
+      if (this.expanded && !this.element.contains(event.target)
+        && !this.anchor?.contains(event.target)) this.hide();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !this.element.hidden) this.hide();
+    });
+    window.addEventListener("resize", () => this.updateLayout());
+    window.addEventListener("scroll", (event) => {
+      if (event.target !== this.element) this.reposition();
+    }, true);
+  }
+
+  getCitation(target) {
+    return target instanceof Element
+      ? target.closest(".inline-citation[data-citation-text], .source-pill-number[data-citation-text]")
+      : null;
+  }
+
+  updateToggle() {
+    this.toggle.setAttribute("aria-label", this.expanded ? "Compact citation" : "Expand citation");
+    this.toggle.setAttribute("aria-expanded", String(this.expanded));
+  }
+
+  updateLayout() {
+    if (!this.anchor) return;
+    this.toggle.hidden = !this.expanded;
+    this.reposition();
+    if (this.expanded) return;
+    const verticalOverflow = this.content.scrollHeight > this.content.clientHeight + 1;
+    const tableOverflow = [...this.content.querySelectorAll(".answer-table-scroll")]
+      .some((table) => table.scrollWidth > table.clientWidth + 1);
+    this.toggle.hidden = !(verticalOverflow || tableOverflow);
+    if (!this.toggle.hidden) this.reposition();
+  }
+
+  cancelHide() {
+    window.clearTimeout(this.hideTimer);
+    this.hideTimer = null;
+  }
+
+  scheduleHide() {
+    if (this.expanded) return;
+    this.cancelHide();
+    this.hideTimer = window.setTimeout(() => this.hide(), 250);
+  }
+
+  hide() {
+    this.cancelHide();
+    this.element.hidden = true;
+    this.anchor?.removeAttribute("aria-describedby");
+    this.anchor = null;
+    this.expanded = false;
+    this.element.classList.remove("is-expanded");
+    this.element.setAttribute("role", "tooltip");
+    this.updateToggle();
+    this.toggle.hidden = true;
+  }
+
+  show(citation) {
+    const text = citation.dataset.citationText?.trim();
+    if (!text) return;
+    const lines = text.split("\n");
+    const firstLine = lines[0].trim();
+    const section = citation.dataset.citationHeading?.trim();
+    const tableTitle = lines[1]?.includes("|") && firstLine.length <= 140
+      ? firstLine : null;
+    const heading = tableTitle || section || `Citation ${citation.textContent.trim()}`;
+    const body = tableTitle
+      ? lines.slice(1).join("\n").trim()
+      : text.startsWith(heading) ? text.slice(heading.length).trim() : text;
+    this.cancelHide();
+    this.anchor?.removeAttribute("aria-describedby");
+    this.anchor = citation;
+    if (this.text !== body || this.headingText !== heading) {
+      this.text = body;
+      this.headingText = heading;
+      this.heading.textContent = heading;
+      renderAnswerContent(this.content, body);
+      this.content.scrollTop = 0;
+    }
+    this.element.hidden = false;
+    citation.setAttribute("aria-describedby", this.element.id);
+    this.updateLayout();
+  }
+
+  reposition() {
+    if (!this.anchor) return;
+    const rect = this.anchor.getBoundingClientRect();
+    const hasTable = this.content.querySelector("table");
+    this.element.style.width = `${Math.min(this.expanded ? 960 : hasTable ? 760 : 420, window.innerWidth - 32)}px`;
+    const tooltipRect = this.element.getBoundingClientRect();
+    const left = Math.max(16, Math.min(
+      window.innerWidth - tooltipRect.width - 16,
+      rect.left + (rect.width - tooltipRect.width) / 2,
+    ));
+    const top = rect.top - tooltipRect.height - 10 >= 16
+      ? rect.top - tooltipRect.height - 10
+      : Math.min(window.innerHeight - tooltipRect.height - 16, rect.bottom + 10);
+    this.element.style.left = `${left}px`;
+    this.element.style.top = `${Math.max(16, top)}px`;
+  }
+}
+
+new CitationTooltip();
+
 function setupSourcePicker() {
   const dialog = document.querySelector("#source-picker");
   const trigger = document.querySelector("#source-picker-trigger");
@@ -382,8 +563,14 @@ function setLoading(button, loading, activity) {
   button.disabled = loading;
   const newChatButton = document.querySelector(".new-chat-button");
   if (newChatButton) newChatButton.disabled = loading;
-  button.dataset.label ||= button.innerHTML;
-  button.innerHTML = loading ? "Working…" : button.dataset.label;
+  if (button.classList.contains("composer-send-button")) {
+    button.dataset.label ||= button.getAttribute("aria-label") || "Send question";
+    button.setAttribute("aria-label", loading ? "Generating answer" : button.dataset.label);
+    button.classList.toggle("is-busy", loading);
+  } else {
+    button.dataset.label ||= button.innerHTML;
+    button.innerHTML = loading ? "Working…" : button.dataset.label;
+  }
   const chatThread = operation === "ask" && document.querySelector(".chat-thread");
   if (chatThread) {
     activity.hidden = !loading;
@@ -486,7 +673,16 @@ function renderInlineCitations(container, text, citations = [], streaming = fals
       badge.className = "inline-citation";
       badge.textContent = match[1];
       badge.setAttribute("aria-label", `Citation ${match[1]}`);
-      if (source) badge.title = displaySource(source);
+      if (source) {
+        const citationText = source.content?.trim();
+        badge.title = citationText ? "" : displaySource(source);
+        if (citationText) {
+          badge.dataset.citationText = citationText;
+          badge.dataset.citationHeading = source.section || displaySource(source);
+          badge.setAttribute("aria-label", `Citation ${match[1]}: ${citationText}`);
+          badge.tabIndex = 0;
+        }
+      }
       parent.append(badge);
     } else {
       const pages = match[2].match(/\d+/g) || [];
@@ -504,12 +700,84 @@ function renderInlineCitations(container, text, citations = [], streaming = fals
   container.replaceChildren(content);
 }
 
+class PipeTable {
+  static cells(line, columns = null) {
+    const values = line.trim().split("|").map((cell) => cell.trim());
+    const hasOuterPipes = values[0] === "" && values.at(-1) === "";
+    if (hasOuterPipes && (columns !== null
+      ? values.length === columns + 2
+      : values.slice(1, -1).every(Boolean))) {
+      return values.slice(1, -1);
+    }
+    return values;
+  }
+
+  static parse(lines, start) {
+    const separator = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+    const headers = this.cells(lines[start]);
+    if (headers.length < 3) return null;
+    const markdown = separator.test(lines[start + 1] || "");
+    const firstRow = lines[start + 1] || "";
+    const plain = firstRow.includes("|") && (
+      this.cells(firstRow, headers.length).length >= headers.length
+      || /^\s*\d+\s*\|/.test(firstRow)
+    );
+    if (!markdown && !plain) return null;
+    const rows = [];
+    let index = start + (markdown ? 2 : 1);
+    while (index < lines.length && lines[index].trim()) {
+      if (markdown && !lines[index].includes("|")) break;
+      if (plain && !lines[index].includes("|")) break;
+      let row = lines[index++];
+      if (plain) {
+        while (this.cells(row, headers.length).length < headers.length
+          && index < lines.length && lines[index].trim()
+          && !/^\s*\d+\s*\|/.test(lines[index])) {
+          row += ` ${lines[index++].trim()}`;
+        }
+      }
+      rows.push(this.cells(row, headers.length));
+    }
+    return rows.length ? { headers, rows, nextIndex: index } : null;
+  }
+
+  static render(parsed, citations, streaming) {
+    const table = document.createElement("table");
+    table.className = "answer-table";
+    const thead = document.createElement("thead");
+    const headerRow = document.createElement("tr");
+    parsed.headers.forEach((value) => {
+      const cell = document.createElement("th");
+      cell.scope = "col";
+      renderInlineCitations(cell, value, citations, streaming);
+      headerRow.append(cell);
+    });
+    thead.append(headerRow);
+    table.append(thead);
+    const tbody = document.createElement("tbody");
+    parsed.rows.forEach((values) => {
+      const row = document.createElement("tr");
+      parsed.headers.forEach((_, column) => {
+        const cell = document.createElement("td");
+        renderInlineCitations(cell, values[column] || "", citations, streaming);
+        row.append(cell);
+      });
+      tbody.append(row);
+    });
+    table.append(tbody);
+    const scrollRegion = document.createElement("div");
+    scrollRegion.className = "answer-table-scroll";
+    scrollRegion.setAttribute("role", "region");
+    scrollRegion.setAttribute("aria-label", "Answer table");
+    scrollRegion.tabIndex = 0;
+    scrollRegion.append(table);
+    return scrollRegion;
+  }
+}
+
 function renderAnswerContent(container, text, citations = [], streaming = false) {
   const lines = text.split("\n");
   const content = document.createDocumentFragment();
-  const separator = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
-  const cells = (line) => line.trim().replace(/^\|/, "").replace(/\|$/, "")
-    .split("|").map((cell) => cell.trim());
   let paragraph = [];
   let list = null;
   const flushParagraph = () => {
@@ -529,43 +797,12 @@ function renderAnswerContent(container, text, citations = [], streaming = false)
       index += 1;
       continue;
     }
-    if (index + 1 < lines.length && lines[index].includes("|") && separator.test(lines[index + 1])) {
+    const parsedTable = lines[index].includes("|") ? PipeTable.parse(lines, index) : null;
+    if (parsedTable) {
       flushParagraph();
       list = null;
-      const headers = cells(lines[index]);
-      const table = document.createElement("table");
-      table.className = "answer-table";
-      const thead = document.createElement("thead");
-      const headerRow = document.createElement("tr");
-      headers.forEach((value) => {
-        const cell = document.createElement("th");
-        cell.scope = "col";
-        renderInlineCitations(cell, value, citations, streaming);
-        headerRow.append(cell);
-      });
-      thead.append(headerRow);
-      table.append(thead);
-      const tbody = document.createElement("tbody");
-      index += 2;
-      while (index < lines.length && lines[index].includes("|")) {
-        const values = cells(lines[index]);
-        const row = document.createElement("tr");
-        headers.forEach((_, column) => {
-          const cell = document.createElement("td");
-          renderInlineCitations(cell, values[column] || "", citations, streaming);
-          row.append(cell);
-        });
-        tbody.append(row);
-        index += 1;
-      }
-      table.append(tbody);
-      const scrollRegion = document.createElement("div");
-      scrollRegion.className = "answer-table-scroll";
-      scrollRegion.setAttribute("role", "region");
-      scrollRegion.setAttribute("aria-label", "Answer table");
-      scrollRegion.setAttribute("tabindex", "0");
-      scrollRegion.append(table);
-      content.append(scrollRegion);
+      content.append(PipeTable.render(parsedTable, citations, streaming));
+      index = parsedTable.nextIndex;
       continue;
     }
     const markdownHeading = line.match(/^\s{0,3}(#{1,3})\s+(.*)$/);
@@ -626,6 +863,17 @@ function renderSourcePills(citations, headingText = "Sources") {
     const number = document.createElement("span");
     number.className = "source-pill-number";
     number.textContent = citations[index].citation_id;
+    const citationText = citations[index].content?.trim();
+    if (citationText) {
+      number.title = "";
+      number.dataset.citationText = citationText;
+      number.dataset.citationHeading = citations[index].section || label;
+      number.tabIndex = 0;
+      number.setAttribute(
+        "aria-label",
+        `Citation ${citations[index].citation_id}: ${citationText}`,
+      );
+    }
     pill.append(number, document.createTextNode(label));
     pill.hidden = index >= 5;
     pills.append(pill);
@@ -1074,6 +1322,7 @@ async function loadUploadedFiles() {
   const list = document.querySelector("[data-upload-list]");
   const empty = document.querySelector("[data-upload-empty]");
   const count = document.querySelector("[data-upload-count]");
+  const reindexButton = document.querySelector("[data-reindex-uploads]");
   if (!list || !empty || !count) return;
   try {
     const response = await fetch(`/v1/${collection}/uploads`);
@@ -1132,11 +1381,57 @@ async function loadUploadedFiles() {
     });
     empty.hidden = uploads.length > 0;
     count.textContent = uploads.length ? `${uploads.length} file${uploads.length === 1 ? "" : "s"}` : "";
+    if (reindexButton && reindexButton.dataset.running !== "true") {
+      reindexButton.disabled = uploads.length === 0;
+    }
   } catch {
     empty.textContent = "Uploaded files will appear here after indexing.";
     empty.hidden = false;
   }
 }
+
+function setupReindexUploads() {
+  const button = document.querySelector("[data-reindex-uploads]");
+  const status = document.querySelector("[data-reindex-status]");
+  if (!button || !status) return;
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    button.dataset.running = "true";
+    button.textContent = "Reindexing…";
+    try {
+      const response = await fetch("/v1/policies/uploads");
+      const uploads = await response.json().catch(() => []);
+      if (!response.ok) throw new Error("Unable to load uploaded documents.");
+      let completed = 0;
+      const failures = [];
+      for (const upload of uploads) {
+        status.textContent = `Reindexing ${completed + failures.length + 1} of ${uploads.length}: ${upload.display_name}`;
+        try {
+          const result = await fetch(
+            `/v1/policies/uploads/${encodeURIComponent(upload.upload_id)}/reindex`,
+            { method: "POST" },
+          );
+          const data = await result.json().catch(() => ({}));
+          if (!result.ok) throw new Error(apiError(data));
+          completed += 1;
+        } catch (error) {
+          failures.push(`${upload.display_name}: ${error.message || "Failed"}`);
+        }
+      }
+      status.textContent = failures.length
+        ? `Reindexed ${completed} of ${uploads.length}. Failed: ${failures.join("; ")}`
+        : `Reindexed ${completed} document${completed === 1 ? "" : "s"}.`;
+    } catch (error) {
+      status.textContent = error.message || "Unable to reindex documents.";
+    } finally {
+      button.dataset.running = "false";
+      button.textContent = "Reindex all";
+      loadUploadedFiles();
+    }
+  });
+}
+
+setupReindexUploads();
 
 function renderBarChart(container, points, { valueSuffix = "", decimals = 0 } = {}) {
   container.replaceChildren();

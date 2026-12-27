@@ -1,4 +1,5 @@
 import { UiScripts } from "./ui-scripts";
+import { chatComposerInput } from "./chat-composer";
 
 export type UiDocument = {
   html: string;
@@ -18,12 +19,16 @@ export function renderUiPage(document: UiDocument) {
 export function bodyMarkup(source: string, data: Record<string, string> = {}): string {
   const match = source.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
   if (!match) throw new Error("Legacy UI page has no body");
-  return prepareInitialChatMarkup(
+  const markup = prepareInitialChatMarkup(
     match[1]
       .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
       .replace(/<header\b[^>]*class=["']topbar["'][^>]*>[\s\S]*?<\/header>/i, ""),
     data,
   );
+  return data.draftPage === "documents" ? markup.replace(
+    "<!-- chat-composer-input -->",
+    chatComposerInput({ promptId: "draft-prompt", promptLabel: "Document request", placeholder: "Describe the document to create…", maxLength: 5000, buttonId: "generate-button", buttonType: "button", buttonLabel: "Create draft", showUpload: true, uploadId: "draft-attachment", uploadLabel: "Attach a document for this draft" }),
+  ) : markup;
 }
 
 export function prepareInitialChatMarkup(markup: string, data: Record<string, string>): string {
@@ -40,7 +45,6 @@ export function prepareInitialChatMarkup(markup: string, data: Record<string, st
   const panel = content.match(/<section\b([^>]*)class=["']panel["']([^>]*)>([\s\S]*?)<\/section>/i);
   const form = panel?.[3].match(/<form\b([^>]*)>([\s\S]*?)<\/form>/i);
   const query = form?.[2].match(/<textarea\b[^>]*>[\s\S]*?<\/textarea>/i)?.[0];
-  const queryLabel = form?.[2].match(/<label\b[^>]*for=["']query["'][^>]*>[\s\S]*?<\/label>/i)?.[0];
   const button = form?.[2].match(/<button\b([^>]*)>[\s\S]*?<\/button>/i);
   const result = panel?.[3].match(/<div\b[^>]*id=["']result["'][^>]*>[\s\S]*?<\/div>/i)?.[0]
     || '<div id="result" class="result"></div>';
@@ -59,20 +63,13 @@ export function prepareInitialChatMarkup(markup: string, data: Record<string, st
     : data.collection === "employees"
       ? "Ask a question about the employee directory. I’ll answer using the indexed evidence and include citations."
       : "Ask a question about company policies. I’ll answer using the indexed evidence and include citations.";
-  const preparedQuery = query.replace(/placeholder=(["'])[^"']*\1/i, `placeholder="${placeholder}"`);
-  const preparedFileLabel = fileLabel?.replace(/<label\b([^>]*)>[\s\S]*?<\/label>/i,
-    '<label$1 class="attachment-button" aria-label="Attach a document for compliance review"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></label>');
-  const preparedFileInput = fileInput?.replace(/\srequired(?:=["'][^"']*["'])?/i, "")
-    .replace(/\sclass=["'][^"']*["']/i, "")
-    .replace(/>$/, ' class="attachment-input">');
-  const buttonAttributes = button[1].replace(/\saria-label=["'][^"']*["']/i, "");
-  const sendButton = `<button${buttonAttributes} aria-label="Send question"><svg class="send-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m21 3-7.4 18-3.7-7.3L3 10.1 21 3Z"/><path d="m9.9 13.7 4.4-4.4"/></svg></button>`;
+  const input = chatComposerInput({ promptId: "query", promptLabel: isCompliance ? "Review focus (optional)" : "Question", placeholder, required: !isCompliance, buttonType: "submit", buttonLabel: "Send question", showUpload: isCompliance, uploadId: "document", uploadLabel: "Attach a document for compliance review" });
   const formAttributes = form[1].replace(/\sclass=["'][^"']*["']/i, "");
   const suggestions = isCompliance ? "" : `<div class="suggestions" aria-label="Example queries">${(data.collection === "employees"
     ? ["Who works in Finance?", "Find people in Operations", "Who has Python experience?"]
     : ["What is the travel reimbursement policy?", "Who approves cyber safety policy?", "What is the leave policy?"])
     .map((suggestion) => `<button type="button" class="suggestion">${suggestion}</button>`).join("")}</div>`;
-  const preparedForm = `<form${formAttributes} class="chat-composer chat-composer-centered">${queryLabel || ""}<div class="chat-input-row">${preparedFileLabel || ""}${preparedFileInput || ""}${preparedQuery}${sendButton}</div>${suggestions}</form>`;
+  const preparedForm = `<form${formAttributes} class="chat-composer chat-composer-centered">${input}${suggestions}</form>`;
   const panelAttributes = `${panel[1]}class="panel chat-shell"${panel[2]}`;
   const chatPanel = `<section ${panelAttributes}><div class="chat-thread" aria-live="polite">${result}</div>${preparedForm}</section>`;
   const sessionActions = '<div class="chat-session-actions"><span>Session memory active</span><button type="button" class="new-chat-button">New chat</button></div>';

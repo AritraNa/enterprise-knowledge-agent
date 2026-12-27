@@ -72,6 +72,7 @@ def _ask_response(
                 source_document=item["source_document"],
                 section=item["section"],
                 page=item["page"] or None,
+                content=item.get("content"),
             )
             for item in result["citations"]
         ],

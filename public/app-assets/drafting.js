@@ -21,7 +21,7 @@ function status(element, message, error = false) {
 
 function setBusy(button, busy, label) {
   button.disabled = busy;
-  if (button.classList.contains("draft-send-button")) {
+  if (button.id === "generate-button") {
     button.setAttribute("aria-label", busy ? "Creating draft" : label);
     button.classList.toggle("is-busy", busy);
     return;
@@ -120,7 +120,7 @@ function setupDocuments() {
 
   attachment.addEventListener("change", () => {
     attachedFile = attachment.files[0] || null;
-    document.querySelector(".draft-attach-button")?.classList.toggle("has-file", Boolean(attachedFile));
+    document.querySelector('.draft-composer .attachment-button')?.classList.toggle("has-file", Boolean(attachedFile));
     attachmentStatus.replaceChildren();
     if (!attachedFile) return;
     const name = document.createElement("span");
@@ -132,7 +132,7 @@ function setupDocuments() {
     remove.addEventListener("click", () => {
       attachment.value = "";
       attachedFile = null;
-      document.querySelector(".draft-attach-button")?.classList.remove("has-file");
+      document.querySelector('.draft-composer .attachment-button')?.classList.remove("has-file");
       attachmentStatus.replaceChildren();
     });
     attachmentStatus.append(name, remove);
@@ -285,7 +285,7 @@ function setupDocuments() {
           sourcesPanel.hidden = !(result.citations || []).length;
           attachment.value = "";
           attachedFile = null;
-          document.querySelector(".draft-attach-button")?.classList.remove("has-file");
+          document.querySelector('.draft-composer .attachment-button')?.classList.remove("has-file");
           attachmentStatus.replaceChildren();
           status(state, "Draft ready for review.");
         } else if (eventData.type === "error") {

@@ -48,6 +48,7 @@ class Citation(BaseModel):
     source_document: str
     section: str
     page: int | None = None
+    content: str | None = None
 
 
 class ChartPoint(BaseModel):
